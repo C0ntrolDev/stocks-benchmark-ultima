@@ -2,4 +2,8 @@
 name = "forecast-benchmark"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["pandas>=2.2"]
+dependencies = ["numpy", "pandas>=2.2"]
+
+[project.optional-dependencies]
+chronos = ["chronos-forecasting>=2,<3"]
+aurora = ["aurora-model==0.2.0"]
