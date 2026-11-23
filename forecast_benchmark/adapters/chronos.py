@@ -57,7 +57,7 @@ class Chronos2Adapter:
         predictions = pd.DataFrame({"target_at": list(request.forecast_dates)})
         for target in request.targets:
             context, positions = _prepare_series(
-                history, request, target, self._time_columns, self._calendar
+                history, request, target, self._time_columns, self._calendar, dtype=np.float32
             )
             horizon = int(positions.max(axis=0)) + 1
             quantiles, _ = self._pipeline.predict_quantiles(

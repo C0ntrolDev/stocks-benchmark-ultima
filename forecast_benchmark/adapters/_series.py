@@ -1,4 +1,5 @@
 from collections.abc import Iterable, Mapping
+from typing import TypeVar
 
 import numpy as np
 import pandas as pd
@@ -6,6 +7,9 @@ from numpy.typing import NDArray
 
 from ..core.contracts import ForecastRequest
 from ..core.dataset import TimestampInput, _convert_time_column
+
+
+_Float = TypeVar("_Float", np.float32, np.float64)
 
 
 def _get_target(
@@ -30,7 +34,9 @@ def _prepare_series(
     target: str,
     time_columns: Mapping[str, str],
     calendar: pd.DatetimeIndex,
-) -> tuple[NDArray[np.float32], NDArray[np.intp]]:
+    *,
+    dtype: type[_Float],
+) -> tuple[NDArray[_Float], NDArray[np.intp]]:
     table, values = _get_target(history, target)
     time_column = time_columns.get(table)
     if time_column is None or time_column not in history[table].columns:
@@ -51,7 +57,7 @@ def _prepare_series(
         or pd.api.types.is_complex_dtype(values)
     ):
         raise ValueError(f"{target}: expected numeric history")
-    context = values.to_numpy(dtype=np.float32, na_value=np.nan)
+    context = values.to_numpy(dtype=dtype, na_value=np.nan)
     if not np.isfinite(context).all():
         raise ValueError(f"{target}: expected finite history")
     return context, positions
