@@ -2,7 +2,46 @@
 
 Ядро бэктеста находится в `forecast_benchmark/core`. Реализации моделей находятся в `forecast_benchmark/adapters`.
 
-Базовые адаптеры используют зависимости ядра. Для сравнения с Chronos-2 и Aurora установи дополнительные SDK командой `pip install '.[chronos,aurora]'`.
+## Установка
+
+Нужен Python 3.11 или новее. Из корня репозитория установи пакет в своё Python-окружение:
+
+```sh
+python -m pip install .
+```
+
+Для разработки можно поставить пакет командой `python -m pip install -e .` или `uv pip install -e .`. Базовые адаптеры доступны сразу. Для Chronos-2 и Aurora установи дополнительные зависимости командой `python -m pip install '.[chronos,aurora]'`.
+
+## Быстрый запуск
+
+После установки этот код можно запустить из любого каталога или в ноутбуке.
+
+```python
+from datetime import timedelta
+
+import pandas as pd
+
+from forecast_benchmark import Dataset, run
+from forecast_benchmark.adapters import LastValueAdapter
+
+dates = pd.date_range("2025-02-03", periods=4)
+market = pd.DataFrame({"close_at": dates, "close": [100, 102, 101, 105]})
+
+report = run(
+    dataset=Dataset({"market": market}, {"market": "close_at"}),
+    models=[LastValueAdapter()],
+    targets=["market.close"],
+    forecasts={dates[1]: [dates[2], dates[3]]},
+    history_window=timedelta(days=30),
+)
+
+print(report.predictions[["target_at", "prediction", "actual"]])
+print(report.metrics[["metric", "value"]])
+```
+
+На отсечке 4 февраля адаптер видит цены `100` и `102`, поэтому прогнозирует `102` на обе даты. Факты равны `101` и `105`, MAE равна `2.0`.
+
+`Dataset` принимает именованные DataFrame и имя колонки времени для каждого из них. В `forecasts` ключ задаёт отсечку, а список — точные даты прогнозов. `run()` возвращает `Report` с таблицами `predictions` и `metrics`. Из `forecast_benchmark` также можно импортировать `ForecastAdapter` и `ForecastRequest` для своего адаптера, а `evaluate()` — для пересчёта метрик по готовым прогнозам.
 
 ## Сравнение четырёх конфигураций
 

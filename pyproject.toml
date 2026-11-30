@@ -1,9 +1,22 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "forecast-benchmark"
 version = "0.1.0"
+description = "Backtesting for time-series forecast adapters"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["numpy", "pandas>=2.2"]
 
 [project.optional-dependencies]
 chronos = ["chronos-forecasting>=2,<3"]
 aurora = ["aurora-model==0.2.0"]
+
+[tool.setuptools.packages.find]
+include = ["forecast_benchmark*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+forecast_benchmark = ["py.typed"]
