@@ -17,7 +17,12 @@ _Actuals: TypeAlias = dict[tuple[pd.Timestamp, str], _NumericValue]
 
 
 class Dataset:
-    """Hold preloaded tables and use their time columns for history and facts."""
+    """Prepare named pandas DataFrames for a backtest.
+
+    Pass `tables={"market": quotes}` and `time_columns={"market": "close_at"}`
+    to use `close_at` for both history slices and exact forecast-date lookups.
+    Each target needs one finite observed value on every requested date.
+    """
 
     def __init__(
         self,
@@ -48,7 +53,11 @@ class Dataset:
         history_window: HistoryWindow,
         history_windows: Mapping[str, HistoryWindow] | None = None,
     ) -> dict[str, pd.DataFrame]:
-        """Return tables with timestamps in (cutoff - window, cutoff]."""
+        """Return copies of rows in each table's `(cutoff - window, cutoff]`.
+
+        Use a positive `timedelta` or `pd.Timedelta` for `history_window`.
+        Override individual table windows with `history_windows`.
+        """
         timestamp = _convert_timestamp(cutoff, "cutoff")
         windows = self._windows(history_window, history_windows)
         return self._slice(timestamp, self._history_bounds(timestamp, windows))

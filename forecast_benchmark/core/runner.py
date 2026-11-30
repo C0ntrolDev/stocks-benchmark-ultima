@@ -28,6 +28,8 @@ METRIC_COLUMNS: list[str] = ["model", "target", "metric", "value", "n_scored"]
 
 @dataclass
 class Report:
+    """Hold one row per prediction and one row per model, target and metric."""
+
     predictions: pd.DataFrame
     metrics: pd.DataFrame
 
@@ -41,7 +43,18 @@ def run(
     history_windows: Mapping[str, HistoryWindow] | None = None,
     metrics: Mapping[str, Metric] | None = None,
 ) -> Report:
-    """Backtest named adapters on shared history slices and exact forecast dates."""
+    """Run each model on the same history at each scheduled cutoff.
+
+    Pass a `Dataset`, adapters with unique names, and targets such as
+    `["market.close"]`. Set `forecasts={cutoff: [date1, date2]}` using exact
+    dates after the cutoff, with an observed value for every target and date.
+    Cutoffs run in the supplied order.
+
+    Set a positive `history_window` and optional per-table `history_windows`.
+    Pass `metrics={"mae": mae, "mse": mse}` to choose metrics. The default is
+    MAE. The returned report includes individual predictions with actuals
+    and aggregate metrics per model and target.
+    """
     if not isinstance(dataset, Dataset):
         raise ValueError("dataset: expected a Dataset")
     targets = _convert_targets(targets)
@@ -66,7 +79,11 @@ def run(
 def evaluate(
     predictions: pd.DataFrame, metrics: Mapping[str, Metric] | None = None
 ) -> pd.DataFrame:
-    """Score aligned prediction and actual rows, separately per model and target."""
+    """Recompute metrics from `report.predictions` without running the models.
+
+    Metric functions receive `(y_true, y_pred)` as one-dimensional arrays
+    ordered by `cutoff` and `target_at` within each model and target.
+    """
     return _score(predictions, _resolve_metrics(metrics))
 
 

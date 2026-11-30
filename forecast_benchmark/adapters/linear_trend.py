@@ -9,7 +9,12 @@ from ._series import _convert_calendar, _prepare_series
 
 
 class LinearTrendAdapter:
-    """Fit a least-squares line for each target and extend it along the calendar."""
+    """Extrapolate a least-squares trend separately for each target.
+
+    Pass the dataset's `time_columns` and an ordered `calendar` covering the
+    history and forecast dates. Fits use consecutive observations on that
+    calendar. A history with one observation produces a constant forecast.
+    """
 
     def __init__(
         self,
@@ -25,6 +30,7 @@ class LinearTrendAdapter:
     def predict(
         self, history: Mapping[str, pd.DataFrame], request: ForecastRequest
     ) -> pd.DataFrame:
+        """Fit on the cutoff's history and return the requested forecast steps."""
         predictions = pd.DataFrame({"target_at": list(request.forecast_dates)})
 
         for target in request.targets:

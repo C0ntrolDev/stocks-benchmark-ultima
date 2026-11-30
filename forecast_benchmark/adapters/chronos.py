@@ -22,7 +22,12 @@ class _ChronosPipeline(Protocol):
 
 
 class Chronos2Adapter:
-    """Run independent median forecasts for the requested targets."""
+    """Forecast each target independently using its Chronos-2 median.
+
+    Use `from_pretrained()` to load weights or pass an existing pipeline.
+    Supply the dataset's `time_columns` and an ordered `calendar` covering
+    consecutive historical observations and all requested forecast dates.
+    """
 
     def __init__(
         self,
@@ -47,6 +52,7 @@ class Chronos2Adapter:
         device: str = "cpu",
         name: str = "chronos2",
     ) -> Self:
+        """Load `model_id` once on the requested `device`, such as CPU or CUDA."""
         chronos = import_module("chronos")
         pipeline = chronos.Chronos2Pipeline.from_pretrained(model_id, device_map=device)
         return cls(pipeline, time_columns=time_columns, calendar=calendar, name=name)
@@ -54,6 +60,7 @@ class Chronos2Adapter:
     def predict(
         self, history: Mapping[str, pd.DataFrame], request: ForecastRequest
     ) -> pd.DataFrame:
+        """Return only the requested dates from each target's median forecast."""
         predictions = pd.DataFrame({"target_at": list(request.forecast_dates)})
         for target in request.targets:
             context, positions = _prepare_series(

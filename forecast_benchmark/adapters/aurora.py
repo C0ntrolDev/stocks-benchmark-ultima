@@ -19,7 +19,13 @@ class _AuroraModel(Protocol):
 
 
 class AuroraAdapter:
-    """Forecast each target in its original units, optionally with headlines."""
+    """Forecast each target from Aurora samples, optionally with headlines.
+
+    Pass a model from `aurora.load_model(device=...)`, the same `device`,
+    the dataset's `time_columns`, and an ordered `calendar` covering history
+    and forecast dates. Set `headlines=("news", "headline")` for text input.
+    Use distinct names to compare numeric and text configurations.
+    """
 
     def __init__(
         self,
@@ -48,6 +54,7 @@ class AuroraAdapter:
     def predict(
         self, history: Mapping[str, pd.DataFrame], request: ForecastRequest
     ) -> pd.DataFrame:
+        """Return the median of `num_samples` trajectories at requested dates."""
         torch = import_module("torch")
         text_inputs = self._tokenize_headlines(history)
         predictions = pd.DataFrame({"target_at": list(request.forecast_dates)})
