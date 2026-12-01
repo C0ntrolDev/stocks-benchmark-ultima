@@ -8,6 +8,7 @@
 pip install -e .
 # Только для соответствующих моделей:
 pip install -e '.[chronos,aurora]'
+pip install -e '.[timestral]'
 ```
 
 Для CUDA установи подходящую сборку [PyTorch](https://pytorch.org/get-started/locally/) в то же окружение. Ядру нужны только NumPy и pandas.
@@ -89,6 +90,20 @@ report = run(dataset, [LastValueAdapter(), chronos, aurora_numeric, aurora_text]
 Обычная загрузка адаптера — `from_pretrained(device=...)`. В примере разделения весов Aurora используется продвинутый конструктор с готовой моделью: обёртки определяют её устройство и не перемещают веса. Для двух независимых загрузок можно создать каждую конфигурацию через `from_pretrained`.
 
 Chronos прогнозирует единственную цель и может читать дополнительные исторические `past_covariates`. Их времена должны совпадать с историей цели по моментам времени, включая эквивалентные часовые пояса. Несовместимые окна дают ошибку до вызова SDK. Признаки не появляются в выходе.
+
+Timestral подключается таким же способом к подготовленным выше `dataset` и `scenarios`:
+
+```python
+from forecast_benchmark.adapters import TimestralAdapter
+
+timestral = TimestralAdapter.from_pretrained(
+    model_id="mistralai/Timestral-209M", device="auto", revision="main",
+    past_covariates=["market.volume"],
+)
+report = run(dataset, [timestral], target="market.close", scenarios=scenarios)
+```
+
+Для воспроизводимости замени `revision="main"` на SHA ревизии весов Hugging Face. `cache_dir` задаёт кэш, `local_files_only=True` разрешает загрузку только локальных файлов. Extra `timestral` закрепляет SDK из [официального GitHub](https://github.com/mistralai/timestral/tree/a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff); ревизия SDK и ревизия весов независимы. Адаптер возвращает медиану одной цели с такими же требованиями к историческим признакам, как Chronos. SDK сам размещает входы на устройстве модели и ограничивает контекст последними 32768 наблюдениями; сохраняются его стандартные симметричное усреднение и ограничение неотрицательного прогноза для неотрицательной истории. Настоящий инференс Timestral на CPU/CUDA в тестах не запускался.
 
 `resolve_device("auto")` выбирает CUDA при доступности PyTorch, иначе CPU. Явные `cuda` и `cuda:N` не переключаются на CPU при ошибке. Bare `cuda` означает текущее устройство CUDA. Aurora проверяет фактическое устройство модели; числовые входы и токены текста используют его, результаты возвращаются на CPU. Числовая и текстовая конфигурации могут разделять веса только на одном устройстве. [MODELS.md](MODELS.md) содержит детали загрузки и интеграций.
 

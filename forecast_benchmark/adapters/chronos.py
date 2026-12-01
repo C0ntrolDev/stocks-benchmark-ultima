@@ -7,7 +7,7 @@ import pandas as pd
 
 from ..core.contracts import ForecastRequest
 from ..core.dataset import History
-from ._series import _numeric_series, _prepare_series
+from ._series import _numeric_series, _prepare_series, _same_dates
 from .device import resolve_device
 
 
@@ -67,11 +67,3 @@ class Chronos2Adapter:
             raise ValueError(f"unexpected or non-finite forecast shape: {median.shape}")
         return pd.DataFrame({"target_at": request.forecast_dates,
                              request.target: median[0, positions, 0]})
-
-
-def _same_dates(left: pd.DatetimeIndex, right: pd.DatetimeIndex) -> bool:
-    if (left.tz is None) != (right.tz is None):
-        return False
-    if left.tz is not None:
-        left, right = left.tz_convert("UTC"), right.tz_convert("UTC")
-    return left.as_unit("ns").equals(right.as_unit("ns"))

@@ -5,6 +5,14 @@ from ..core.contracts import ForecastRequest
 from ..core.dataset import History
 
 
+def _same_dates(left: pd.DatetimeIndex, right: pd.DatetimeIndex) -> bool:
+    if (left.tz is None) != (right.tz is None):
+        return False
+    if left.tz is not None:
+        left, right = left.tz_convert("UTC"), right.tz_convert("UTC")
+    return left.as_unit("ns").equals(right.as_unit("ns"))
+
+
 def _numeric_series(history: History, ref: str, *, dtype=np.float64):
     values = history.series(ref)
     if (not pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values)
