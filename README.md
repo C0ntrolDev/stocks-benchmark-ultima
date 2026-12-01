@@ -1,104 +1,109 @@
-# Forecast Benchmark
+# forecast-benchmark
 
-Ядро бэктеста находится в `forecast_benchmark/core`. Реализации моделей находятся в `forecast_benchmark/adapters`.
+Сравнение прогнозных моделей на исторических сценариях. Один прогон оценивает одну цель в её исходных единицах. Сценарии задают отсечку, точные даты и разрешённые окна истории каждого поля.
 
 ## Установка
 
-Нужен Python 3.11 или новее. Из корня репозитория установи пакет в своё Python-окружение:
+```sh
+pip install -e .
+# Только для соответствующих моделей:
+pip install -e '.[chronos,aurora]'
+```
+
+Для CUDA установи подходящую сборку [PyTorch](https://pytorch.org/get-started/locally/) в то же окружение. Ядру нужны только NumPy и pandas.
+
+## Минимальный пример
+
+```python
+from datetime import timedelta
+import pandas as pd
+from forecast_benchmark import Dataset, Scenario, run
+from forecast_benchmark.adapters import LastValueAdapter, LinearTrendAdapter
+
+at = pd.to_datetime(["2025-02-03", "2025-02-04", "2025-02-05"])
+market = pd.DataFrame({"close_at": at, "close": [100, 102, 105]})
+dataset = Dataset({"market": market}, {"market": "close_at"})
+scenarios = [
+    Scenario(
+        name="monday",
+        cutoff=at[0],
+        forecast_dates=[at[2]],
+        history_windows={"market.close": timedelta(days=30)},
+    ),
+    Scenario(
+        name="tuesday",
+        cutoff=at[1],
+        forecast_dates=[at[2]],
+        history_windows={"market.close": timedelta(days=7)},
+    ),
+]
+report = run(dataset, [LastValueAdapter(), LinearTrendAdapter()],
+             target="market.close", scenarios=scenarios)
+print(report.predictions)
+print(report.metrics)
+```
+
+Окна задаются полными ссылками `таблица.колонка`. В адаптер попадают только эти поля в `(cutoff - duration, cutoff]`; `history.series(ref)` возвращает копию Series с индексом времени. Разные поля сохраняют независимые окна и индексы. `time_columns` задаются только Dataset. Цель и расписание больше не передаются через `targets`, `forecasts` и общие окна `run()`.
+
+Точная семантика шагов, проверки и контракт ответа описаны в [SPEC.md](SPEC.md). В частности, промежуточные шаги SDK соответствуют существующим строкам цели; библиотека не создаёт календарь и не восстанавливает отсутствующие строки.
+
+## Четыре конфигурации на общих сценариях
+
+```python
+from datetime import timedelta
+from forecast_benchmark import Dataset, Scenario, run
+from forecast_benchmark.adapters import (
+    AuroraAdapter, Chronos2Adapter, LastValueAdapter, resolve_device,
+)
+
+# market и news уже загружены и относятся к нужной акции.
+dataset = Dataset(
+    {"market": market, "news": news},
+    {"market": "close_at", "news": "published_at"},
+)
+scenarios = [Scenario(
+    name="close_30d",
+    cutoff=monday_close,
+    forecast_dates=[wednesday_close],
+    history_windows={
+        "market.close": timedelta(days=30),
+        "market.volume": timedelta(days=30),
+        "news.headline": timedelta(days=7),
+    },
+)]
+device = resolve_device("auto")  # cpu, cuda или cuda:N можно задать явно.
+chronos = Chronos2Adapter.from_pretrained(
+    device=device, past_covariates=["market.volume"],
+)
+# Для разделения одних весов используем готовый объект SDK из загрузчика.
+from aurora import load_model
+shared_model = load_model(device=device)
+aurora_numeric = AuroraAdapter(shared_model, name="aurora_numeric")
+aurora_text = AuroraAdapter(
+    shared_model, name="aurora_text", headlines=("news", "headline"),
+)
+report = run(dataset, [LastValueAdapter(), chronos, aurora_numeric, aurora_text],
+             target="market.close", scenarios=scenarios)
+```
+
+Обычная загрузка адаптера — `from_pretrained(device=...)`. В примере разделения весов Aurora используется продвинутый конструктор с готовой моделью: обёртки определяют её устройство и не перемещают веса. Для двух независимых загрузок можно создать каждую конфигурацию через `from_pretrained`.
+
+Chronos прогнозирует единственную цель и может читать дополнительные исторические `past_covariates`. Их времена должны совпадать с историей цели по моментам времени, включая эквивалентные часовые пояса. Несовместимые окна дают ошибку до вызова SDK. Признаки не появляются в выходе.
+
+`resolve_device("auto")` выбирает CUDA при доступности PyTorch, иначе CPU. Явные `cuda` и `cuda:N` не переключаются на CPU при ошибке. Bare `cuda` означает текущее устройство CUDA. Aurora проверяет фактическое устройство модели; числовые входы и токены текста используют его, результаты возвращаются на CPU. Числовая и текстовая конфигурации могут разделять веса только на одном устройстве. [MODELS.md](MODELS.md) содержит детали загрузки и интеграций.
+
+`report.predictions` включает `model`, `scenario`, `cutoff`, `target_at`, `target`, `prediction`, `actual`. `report.metrics` группирует по модели, сценарию и цели. Для повторной оценки без инференса:
+
+```python
+from forecast_benchmark import evaluate, mae, mse
+scores = evaluate(report.predictions, metrics={"mae": mae, "mse": mse})
+```
+
+## Офлайн-проверки
 
 ```sh
-python -m pip install .
+.venv/bin/python -m unittest discover -s tests -v
+git diff --check
 ```
 
-Для разработки можно поставить пакет командой `python -m pip install -e .` или `uv pip install -e .`. Базовые адаптеры доступны сразу. Для Chronos-2 и Aurora установи дополнительные зависимости командой `python -m pip install '.[chronos,aurora]'`.
-
-## Быстрый запуск
-
-После установки этот код можно запустить из любого каталога или в ноутбуке.
-
-```python
-from datetime import timedelta
-
-import pandas as pd
-
-from forecast_benchmark import Dataset, run
-from forecast_benchmark.adapters import LastValueAdapter
-
-dates = pd.date_range("2025-02-03", periods=4)
-market = pd.DataFrame({"close_at": dates, "close": [100, 102, 101, 105]})
-
-report = run(
-    dataset=Dataset({"market": market}, {"market": "close_at"}),
-    models=[LastValueAdapter()],
-    targets=["market.close"],
-    forecasts={dates[1]: [dates[2], dates[3]]},
-    history_window=timedelta(days=30),
-)
-
-print(report.predictions[["target_at", "prediction", "actual"]])
-print(report.metrics[["metric", "value"]])
-```
-
-На отсечке 4 февраля адаптер видит цены `100` и `102`, поэтому прогнозирует `102` на обе даты. Факты равны `101` и `105`, MAE равна `2.0`.
-
-## Публичный API
-
-Основные функции и типы импортируются из `forecast_benchmark`.
-
-| Вызов | Когда и как использовать |
-|---|---|
-| `Dataset(tables, time_columns)` | Передай готовые DataFrame по именам, например `{"market": quotes}`, и укажи колонку времени каждой таблицы, например `{"market": "close_at"}`. |
-| `dataset.slice(cutoff, history_window, history_windows=None)` | Посмотри, какие строки увидит модель. Окно закрыто справа, `(cutoff - window, cutoff]`. Длительность можно переопределить по имени таблицы. |
-| `run(dataset, models, targets, forecasts, history_window, ...)` | Сравни адаптеры с уникальными именами на одном расписании. Укажи цели как `["market.close"]`, а расписание как `{cutoff: [date1, date2]}`. На каждую дату после отсечки нужен один факт для каждой цели. Для скользящего прогона передай несколько отсечек. |
-| `evaluate(report.predictions, metrics=None)` | Пересчитай метрики по готовым прогнозам. В `run()` и `evaluate()` по умолчанию используется MAE. Передай `metrics={"mse": mse}`, чтобы выбрать MSE. |
-
-`report.predictions` хранит модель, отсечку, дату прогноза, цель, прогноз и факт. `report.metrics` хранит значение метрики и число прогнозов `n_scored` для каждой пары «модель, цель». Функция метрики получает одномерные массивы `(y_true, y_pred)` в порядке отсечки и даты прогноза.
-
-Для своего адаптера задай `name` и реализуй `predict(history, request)` по контракту `ForecastAdapter`. `history` содержит срезы таблиц, а `ForecastRequest` — отсечку, даты и цели. Верни DataFrame с одной строкой на запрошенную дату, колонкой `target_at` и колонками с полными именами целей.
-
-## Адаптеры
-
-Адаптеры импортируются из `forecast_benchmark.adapters`.
-
-| Адаптер | Как подключить |
-|---|---|
-| `LastValueAdapter` | Добавь `LastValueAdapter()` в `models`. Он повторяет последнее непропущенное значение каждой цели. |
-| `LinearTrendAdapter` | Передай `time_columns` и `calendar`. Адаптер строит прямую по истории каждой цели и продолжает её по торговым шагам. При одной точке повторяет её значение. |
-| `Chronos2Adapter` | Вызови `Chronos2Adapter.from_pretrained(time_columns=..., calendar=..., device="cpu")` один раз перед прогоном. Адаптер прогнозирует медиану каждой цели отдельно. |
-| `AuroraAdapter` | Передай загруженную модель, её `device`, `time_columns` и `calendar`. Добавь `headlines=("news", "headline")` для варианта с текстом. Итоговый прогноз — медиана сгенерированных траекторий по каждой запрошенной дате. |
-
-## Сравнение четырёх конфигураций
-
-`market` и `news` — загруженные DataFrame. `calendar` — упорядоченные даты торговых закрытий без цен. Календарь должен покрывать историю и все запрошенные даты. `forecasts` задаёт отсечки и даты для оценки.
-
-```python
-from datetime import timedelta
-
-from aurora import load_model
-
-from forecast_benchmark import Dataset, run
-from forecast_benchmark.adapters import AuroraAdapter, Chronos2Adapter, LastValueAdapter
-
-time_columns = {"market": "close_at", "news": "published_at"}
-dataset = Dataset({"market": market, "news": news}, time_columns)
-
-device = "cuda"  # Укажи "cpu" для запуска на CPU.
-settings = {"time_columns": time_columns, "calendar": tuple(calendar), "device": device}
-aurora = load_model(device=device)
-
-report = run(
-    dataset=dataset,
-    models=[
-        LastValueAdapter(),
-        Chronos2Adapter.from_pretrained(**settings),
-        AuroraAdapter(aurora, name="aurora_numeric", **settings),
-        AuroraAdapter(aurora, name="aurora_headlines", headlines=("news", "headline"), **settings),
-    ],
-    targets=["market.close"],
-    forecasts=forecasts,
-    history_window=timedelta(days=30),
-    history_windows={"news": timedelta(days=7)},
-)
-```
-
-Обе конфигурации Aurora используют один загруженный экземпляр модели.
+Тесты используют синтетические данные и заглушки SDK, включая проверки переноса чисел и текста на CUDA, владения устройством модели и загрузки один раз. Они не требуют PyTorch, GPU, сети или весов и не подтверждают настоящий GPU-инференс.

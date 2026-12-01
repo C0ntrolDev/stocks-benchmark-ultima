@@ -1,4 +1,4 @@
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -47,90 +47,90 @@ class Dataset:
             order = observed.argsort(kind="stable")
             self._tables[name] = _Table(frame.iloc[order].copy(), observed.take(order))
 
-    def slice(
-        self,
-        cutoff: TimestampInput,
-        history_window: HistoryWindow,
-        history_windows: Mapping[str, HistoryWindow] | None = None,
-    ) -> dict[str, pd.DataFrame]:
-        """Return copies of rows in each table's `(cutoff - window, cutoff]`.
+    def _field(self, ref: str) -> tuple["_Table", str]:
+        if not isinstance(ref, str):
+            raise ValueError(f"{ref!r}: expected table.column")
+        name, _, column = ref.partition(".")
+        if name not in self._tables or column not in self._tables[name].frame.columns:
+            raise ValueError(f"{ref}: unknown table or column")
+        return self._tables[name], column
 
-        Use a positive `timedelta` or `pd.Timedelta` for `history_window`.
-        Override individual table windows with `history_windows`.
-        """
+    def slice(self, cutoff: TimestampInput, history_windows: Mapping[str, HistoryWindow]) -> "History":
+        """Return only named fields, each with its own observed-time window."""
         timestamp = _convert_timestamp(cutoff, "cutoff")
-        windows = self._windows(history_window, history_windows)
-        return self._slice(timestamp, self._history_bounds(timestamp, windows))
+        if not isinstance(history_windows, Mapping):
+            raise ValueError("history_windows: expected a mapping of full field references")
+        bounds = self._history_bounds(timestamp, history_windows)
+        fields = {}
+        for ref, lower in bounds.items():
+            table, column = self._field(ref)
+            if table.observed.empty:
+                observed = table.observed
+                values = table.frame[column].array.copy()
+            else:
+                mask = (table.observed > lower) & (table.observed <= timestamp)
+                observed = table.observed[mask]
+                values = table.frame.loc[mask, column].array.copy()
+            fields[ref] = pd.Series(values, index=observed, name=ref)
+        return History(fields)
 
-    def _windows(
-        self,
-        history_window: HistoryWindow,
-        history_windows: Mapping[str, HistoryWindow] | None,
-    ) -> dict[str, HistoryWindow]:
-        default = _check_duration(history_window, "history_window")
-        windows = dict.fromkeys(self._tables, default)
-        if history_windows is not None:
-            if not isinstance(history_windows, Mapping):
-                raise ValueError("history_windows: expected a mapping")
-            for name, value in history_windows.items():
-                if name not in windows:
-                    raise ValueError(f"history_windows: unknown table {name!r}")
-                windows[name] = _check_duration(value, f"history_windows[{name!r}]")
-        return windows
-
-    def _history_bounds(
-        self, cutoff: pd.Timestamp, windows: Mapping[str, HistoryWindow]
-    ) -> dict[str, pd.Timestamp]:
-        bounds: dict[str, pd.Timestamp] = {}
-        for name, table in self._tables.items():
-            if len(table.frame) and (cutoff.tz is None) != (table.observed.tz is None):
-                raise ValueError(f"{name}: incompatible time zone for cutoff {cutoff}")
+    def _history_bounds(self, cutoff: pd.Timestamp, history_windows: Mapping[str, HistoryWindow]):
+        bounds = {}
+        for ref, duration in history_windows.items():
+            table, _ = self._field(ref)
+            duration = _check_duration(duration, f"history_windows[{ref!r}]")
+            self._check_timezone(table, cutoff, ref)
             try:
-                bounds[name] = cutoff - windows[name]
+                bounds[ref] = cutoff - duration
             except (OverflowError, ValueError) as exc:
-                raise ValueError(f"{name}: invalid history boundary for cutoff {cutoff}") from exc
+                raise ValueError(f"{ref}: invalid history boundary") from exc
         return bounds
 
-    def _slice(
-        self, cutoff: pd.Timestamp, bounds: Mapping[str, pd.Timestamp]
-    ) -> dict[str, pd.DataFrame]:
-        history: dict[str, pd.DataFrame] = {}
-        for name, table in self._tables.items():
-            frame = table.frame
-            if len(frame):
-                observed = table.observed
-                in_window = (observed > bounds[name]) & (observed <= cutoff)
-                frame = frame.loc[in_window]
-            history[name] = frame.copy()
-        return history
+    @staticmethod
+    def _check_timezone(table: "_Table", timestamp: pd.Timestamp, label: str) -> None:
+        if len(table.observed) and (table.observed.tz is None) != (timestamp.tz is None):
+            raise ValueError(f"{label}: incompatible time zone for {timestamp}")
 
-    def _actuals(self, targets: Iterable[str], dates: Collection[pd.Timestamp]) -> _Actuals:
+    def _target_times(self, target: str) -> pd.DatetimeIndex:
+        table, _ = self._field(target)
+        if not table.observed.is_unique:
+            repeated = table.observed[table.observed.duplicated()][0]
+            raise ValueError(f"{target} at {repeated}: ambiguous target timestamp")
+        return table.observed
+
+    def _forecast_times(self, target: str, cutoff: pd.Timestamp,
+                        dates: Collection[pd.Timestamp]):
+        times = self._target_times(target)
+        table, _ = self._field(target)
+        self._check_timezone(table, cutoff, target)
+        future = times[(times > cutoff) & (times <= max(dates))]
+        past = times[times <= cutoff]
+        return tuple(future), past[-1] if len(past) else None
+
+    def _actuals(self, target: str, dates: Collection[pd.Timestamp]) -> _Actuals:
+        table, column = self._field(target)
+        relevant = table.observed.isin(dates)
+        observed = table.observed[relevant]
+        rows = table.frame.loc[relevant].set_axis(observed)
         actuals: _Actuals = {}
-        targets_by_table: dict[str, dict[str, str]] = {}
-        for target in targets:
-            name, _, column = target.partition(".")
-            if name not in self._tables or column not in self._tables[name].frame.columns:
-                raise ValueError(f"{target}: unknown target table or column")
-            targets_by_table.setdefault(name, {})[target] = column
-
-        for name, columns in targets_by_table.items():
-            table = self._tables[name]
-            label = ", ".join(columns)
-
-            relevant = table.observed.isin(dates)
-            observed = table.observed[relevant]
-            repeated = observed[observed.duplicated()]
-            if len(repeated):
-                raise ValueError(f"{label} at {repeated[0]}: ambiguous actual")
-            rows = table.frame.loc[relevant].set_axis(observed)
-            for target_at in dates:
-                if target_at not in observed:
-                    raise ValueError(f"{label} at {target_at}: missing actual")
-                for target, column in columns.items():
-                    actuals[target_at, target] = _check_finite_number(
-                        rows.at[target_at, column], f"{target} at {target_at}"
-                    )
+        for target_at in dates:
+            if target_at not in observed:
+                raise ValueError(f"{target} at {target_at}: missing actual")
+            actuals[target_at, target] = _check_finite_number(
+                rows.at[target_at, column], f"{target} at {target_at}")
         return actuals
+
+
+class History:
+    """Limited independent field histories. Reads return defensive copies."""
+
+    def __init__(self, fields: Mapping[str, pd.Series]) -> None:
+        self.__fields = {ref: values.copy(deep=True) for ref, values in fields.items()}
+
+    def series(self, ref: str) -> pd.Series:
+        if ref not in self.__fields:
+            raise ValueError(f"{ref}: missing history field")
+        return self.__fields[ref].copy(deep=True)
 
 
 @dataclass

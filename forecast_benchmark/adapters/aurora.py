@@ -1,13 +1,14 @@
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from importlib import import_module
-from typing import Any, Protocol
+from typing import Any, Protocol, Self
 
 import numpy as np
 import pandas as pd
 
 from ..core.contracts import ForecastRequest
-from ..core.dataset import TimestampInput
-from ._series import _convert_calendar, _prepare_series
+from ..core.dataset import History
+from ._series import _prepare_series
+from .device import resolve_device
 
 
 class _AuroraModel(Protocol):
@@ -19,72 +20,82 @@ class _AuroraModel(Protocol):
 
 
 class AuroraAdapter:
-    """Forecast each target from Aurora samples, optionally with headlines.
+    """Aurora samples for one target, optionally conditioned on headlines.
 
-    Pass a model from `aurora.load_model(device=...)`, the same `device`,
-    the dataset's `time_columns`, and an ordered `calendar` covering history
-    and forecast dates. Set `headlines=("news", "headline")` for text input.
-    Use distinct names to compare numeric and text configurations.
+    Load placement belongs to from_pretrained; wrapping a model never moves it.
     """
 
     def __init__(
         self,
         model: _AuroraModel,
         *,
-        time_columns: Mapping[str, str],
-        calendar: Iterable[TimestampInput],
         name: str = "aurora",
         headlines: tuple[str, str] | None = None,
-        device: str = "cpu",
+        device: str | None = None,
         num_samples: int = 20,
         inference_token_len: int = 48,
     ) -> None:
         if num_samples <= 0 or inference_token_len <= 0:
             raise ValueError("Aurora sample count and token length must be positive")
+        actual = _model_device(model)
+        requested = actual if device is None else resolve_device(device)
+        if _canonical_device(requested) != _canonical_device(actual):
+            raise ValueError(f"Aurora model device {actual!r} does not match requested {requested!r}")
+        device = _canonical_device(actual)
+        if headlines is not None and (not isinstance(headlines, tuple) or len(headlines) != 2
+                                      or any(not isinstance(value, str) or not value for value in headlines)):
+            raise ValueError("headlines: expected (table, column)")
         self.name = name
         self._model = model
         self._model.eval()
-        self._time_columns = dict(time_columns)
-        self._calendar = _convert_calendar(calendar)
         self._headlines = headlines
         self._device = device
         self._num_samples = num_samples
         self._inference_token_len = inference_token_len
 
-    def predict(
-        self, history: Mapping[str, pd.DataFrame], request: ForecastRequest
-    ) -> pd.DataFrame:
-        """Return the median of `num_samples` trajectories at requested dates."""
+    @classmethod
+    def from_pretrained(
+        cls,
+        *,
+        device: str = "cpu",
+        name: str = "aurora",
+        headlines: tuple[str, str] | None = None,
+        num_samples: int = 20,
+        inference_token_len: int = 48,
+    ) -> Self:
+        """Load weights once, using the same device policy as Chronos-2."""
+        device = resolve_device(device)
+        aurora = import_module("aurora")
+        model = aurora.load_model(device=device)
+        return cls(
+            model, device=device,
+            name=name, headlines=headlines, num_samples=num_samples,
+            inference_token_len=inference_token_len,
+        )
+
+    def predict(self, history: History, request: ForecastRequest) -> pd.DataFrame:
+        context, positions = _prepare_series(history, request, dtype=np.float32)
+        # Verify ownership again if external code moved shared weights.
+        if _canonical_device(_model_device(self._model)) != _canonical_device(self._device):
+            raise ValueError("Aurora model device changed after adapter construction")
         torch = import_module("torch")
         text_inputs = self._tokenize_headlines(history)
-        predictions = pd.DataFrame({"target_at": list(request.forecast_dates)})
+        horizon = len(request.future_index)
+        samples = self._model.generate(
+            inputs=torch.as_tensor(context.reshape(1, -1), device=self._device),
+            max_output_length=horizon, num_samples=self._num_samples,
+            inference_token_len=self._inference_token_len, **text_inputs)
+        paths = np.asarray(samples.detach().cpu().numpy(), dtype=float)
+        if paths.shape != (1, self._num_samples, horizon) or not np.isfinite(paths).all():
+            raise ValueError(f"unexpected or non-finite forecast shape: {paths.shape}")
+        return pd.DataFrame({"target_at": request.forecast_dates,
+                             request.target: np.median(paths[0], axis=0)[positions]})
 
-        for target in request.targets:
-            context, positions = _prepare_series(
-                history, request, target, self._time_columns, self._calendar, dtype=np.float32
-            )
-            horizon = int(positions.max(axis=0)) + 1
-            samples = self._model.generate(
-                inputs=torch.as_tensor(context.reshape(1, -1), device=self._device),
-                max_output_length=horizon,
-                num_samples=self._num_samples,
-                inference_token_len=self._inference_token_len,
-                **text_inputs,
-            )
-            paths = np.asarray(samples.detach().cpu().numpy(), dtype=float)
-            if paths.shape != (1, self._num_samples, horizon):
-                raise ValueError(f"{self.name}: unexpected forecast shape for {target}: {paths.shape}")
-            predictions[target] = np.median(paths[0], axis=0)[positions]
-        return predictions
-
-    def _tokenize_headlines(self, history: Mapping[str, pd.DataFrame]) -> dict[str, object]:
+    def _tokenize_headlines(self, history: History) -> dict[str, object]:
         if self._headlines is None:
             return {}
         table, column = self._headlines
-        if table not in history or column not in history[table].columns:
-            raise ValueError(f"{self.name}: missing headline column {table}.{column}")
-
-        headlines = history[table][column].dropna().astype(str).tolist()
+        headlines = history.series(f"{table}.{column}").dropna().astype(str).tolist()
         if not headlines:
             return {}
         text = "\n".join(reversed(headlines))
@@ -98,3 +109,27 @@ class AuroraAdapter:
         if "token_type_ids" in encoded:
             inputs["text_token_type_ids"] = encoded["token_type_ids"].to(self._device)
         return inputs
+
+
+def _canonical_device(device: str) -> str:
+    if device == "cuda":
+        torch = import_module("torch")
+        return f"cuda:{torch.cuda.current_device()}"
+    return device
+
+
+def _model_device(model: object) -> str:
+    """Inspect model placement without importing torch or changing weights."""
+    device = getattr(model, "device", None)
+    # torch.device stringifies; arbitrary dynamic mock attributes do not qualify.
+    if isinstance(device, str) or type(device).__module__ == "torch":
+        return resolve_device(str(device))
+    parameters = getattr(model, "parameters", None)
+    if callable(parameters):
+        try:
+            devices = {str(parameter.device) for parameter in parameters()}
+        except (TypeError, AttributeError) as exc:
+            raise ValueError("Aurora: cannot infer model device") from exc
+        if len(devices) == 1:
+            return resolve_device(devices.pop())
+    raise ValueError("Aurora: cannot infer a single model device; expose model.device or parameters()")
