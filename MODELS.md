@@ -1,5 +1,15 @@
 # Модельные адаптеры
 
+## TimesFM-3
+
+`TimesFM3Adapter.from_pretrained(model_id="google/timesfm-3.0-pytorch", device="cpu", revision=None, cache_dir=None, local_files_only=False)` загружает модель один раз через `timesfm3.TimesFM3Forecaster.from_pretrained`. Зависимость `timesfm[torch]==3.0.2` устанавливается extra `timesfm`. Устройство выбирается общей функцией `resolve_device`, ошибка явного CUDA не приводит к повторной загрузке на CPU. `TimesFM3Adapter(forecaster, name="timesfm3", past_covariates=())` сохраняет готовый объект без перемещения весов.
+
+Цель передаётся в SDK одномерным массивом `(T,)`; необязательные `past_covariates` — массивом `(C, T)` через параметр SDK `past_only_covariates`. Их времена должны совпадать с историей цели по моментам времени. Пропуски и неконечные значения отвергаются до SDK, ряды для совмещения не обрезаются и не заполняются. Вызов `forecaster.predict(context, horizon=len(request.future_index))` возвращает `ForecastOutput.forecast` — медиану `(H,)` в исходных единицах. Ответ содержит только позиции `request.forecast_dates`. Будущие значения не передаются, цель одна, контракт раннера не меняется.
+
+SDK сам переносит NumPy-входы на устройство весов и возвращает NumPy-результат. Он ограничивает контекст последними 15360 наблюдениями. Используются настройки обычного `TimesFM3Forecaster`: `sort_quantiles=True`, `use_symmetric_averaging=False`, `make_positive=False`, `use_znorm=False`, `padding_mode="none"`. Полный набор квантилей в отчёт не включается. API сверен с [выпуском 3.0.2](https://pypi.org/project/timesfm/3.0.2/) и его исходниками, включая отличие от `TimesFM3Evaluator`. Скачиваемые веса имеют [некоммерческую лицензию](https://huggingface.co/google/timesfm-3.0-pytorch/blob/main/LICENSE); реальный инференс на CPU/CUDA не проверялся.
+
+## Общий контракт и остальные адаптеры
+
 Все адаптеры реализуют `predict(history, request) -> DataFrame` по `SPEC.md`: одна цель из `request.target`, только запрошенные даты, конечные значения в исходной шкале. Метаданные времени принадлежат Dataset. Адаптеры не принимают `time_columns` или календарь. Шаговые модели используют `request.future_index` и проверяют `context_end`.
 
 - `LastValueAdapter()` повторяет последнее непустое наблюдение цели из разрешённой истории. Пустая история или неконечное последнее значение — ошибка.

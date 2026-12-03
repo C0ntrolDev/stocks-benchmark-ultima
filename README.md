@@ -9,6 +9,7 @@ pip install -e .
 # Только для соответствующих моделей:
 pip install -e '.[chronos,aurora]'
 pip install -e '.[timestral]'
+pip install -e '.[timesfm]'
 ```
 
 Для CUDA установи подходящую сборку [PyTorch](https://pytorch.org/get-started/locally/) в то же окружение. Ядру нужны только NumPy и pandas.
@@ -113,6 +114,26 @@ report = run(dataset, [timestral], target="market.close", scenarios=scenarios)
 from forecast_benchmark import evaluate, mae, mse
 scores = evaluate(report.predictions, metrics={"mae": mae, "mse": mse})
 ```
+
+## TimesFM-3
+
+После установки extra `timesfm` можно использовать ранее подготовленные `dataset` и `scenarios`:
+
+```python
+from forecast_benchmark.adapters import TimesFM3Adapter
+
+timesfm = TimesFM3Adapter.from_pretrained(
+    model_id="google/timesfm-3.0-pytorch",
+    device="cuda:0",
+)
+report = run(dataset, [timesfm], target="market.close", scenarios=scenarios)
+```
+
+`device="auto"` выбирает доступное устройство; `revision`, `cache_dir` и `local_files_only` управляют загрузкой весов. `TimesFM3Adapter(forecaster)` принимает уже загруженный `timesfm3.TimesFM3Forecaster`. Дополнительные исторические числовые поля задаются через `past_covariates=["market.volume"]` и должны присутствовать в окнах сценария с теми же timestamps, что цель.
+
+Используется PyTorch API пакета `timesfm[torch]==3.0.2`. Адаптер возвращает медианный прогноз одной цели. SDK сам размещает входы на устройстве модели и ограничивает контекст последними 15360 наблюдениями. Сохраняются настройки обычного `TimesFM3Forecaster`: сортировка квантилей включена, симметричное усреднение и принудительная неотрицательность выключены. Это не настройки `TimesFM3Evaluator` для бенчмарков.
+
+Скачиваемые веса TimesFM-3 имеют [лицензию для некоммерческого, непроизводственного использования](https://huggingface.co/google/timesfm-3.0-pytorch/blob/main/LICENSE). Тесты адаптера работают с заглушками; запуск с настоящими весами на CPU/CUDA не проверялся.
 
 ## Офлайн-проверки
 
