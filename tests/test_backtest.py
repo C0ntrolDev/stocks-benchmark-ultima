@@ -1,11 +1,13 @@
 from dataclasses import FrozenInstanceError
 from datetime import timedelta
 from unittest import TestCase
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
 from forecast_benchmark import Dataset, ForecastStep, Scenario, evaluate, mae, mse, rolling, run
+from forecast_benchmark.core import runner as runner_module
 
 MONDAY, TUESDAY, WEDNESDAY, THURSDAY = pd.date_range('2025-02-03', periods=4)
 DAY = timedelta(days=1)
@@ -126,6 +128,32 @@ class BacktestTest(TestCase):
         report = self.backtest(target='market.volume', models=[volume], scenarios=[self.scenario()])
         self.assertEqual(report.predictions.actual.tolist(), [300000])
         self.assertEqual(report.metrics.value.tolist(), [10000])
+
+    def test_metrics_do_not_overflow_integer_arithmetic(self):
+        for actual, predicted in ((0, 2**32), (2**63 - 1, -(2**63))):
+            market = self.market.copy()
+            market.loc[market['at'].eq(WEDNESDAY), 'close'] = actual
+            dataset = Dataset({'market': market}, {'market': 'at'})
+            model = Model(transform=lambda frame: frame.assign(**{'market.close': predicted}))
+            report = run(dataset, [model], 'market.close',
+                         [self.scenario(windows={'market.close': 2 * DAY})],
+                         metrics={'mae': mae, 'mse': mse})
+            difference = float(predicted) - float(actual)
+            self.assertEqual(report.metrics.value.tolist(),
+                             [abs(difference), difference ** 2])
+
+    def test_run_prepares_scenarios_once(self):
+        with patch.object(runner_module, '_prepare', wraps=runner_module._prepare) as prepare:
+            self.backtest()
+        self.assertEqual(prepare.call_count, 1)
+
+    def test_blank_model_name_rejected_before_inference(self):
+        for name in ('', '   ', '\t\n'):
+            model = Model(name)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Invalid adapter'):
+                self.backtest(models=[self.model, model])
+            self.assertEqual(self.model.calls, [])
+            self.assertEqual(model.calls, [])
 
     def test_empty_history_retains_field_dtype_and_datetime_index(self):
         history = self.dataset.slice(MONDAY - 5 * DAY, {'market.close': DAY, 'news.headline': DAY})

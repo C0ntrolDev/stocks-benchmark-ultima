@@ -62,8 +62,7 @@ def run(
             except ValueError as exc:
                 raise ValueError(f"{label}: {exc}") from exc
     predictions = pd.DataFrame(rows, columns=PREDICTION_COLUMNS)
-    return Report(predictions, evaluate(predictions, dataset=dataset, scenarios=scenarios,
-                                        metrics=functions))
+    return Report(predictions, _evaluate(predictions, dataset, prepared, functions))
 
 
 def _prepare(dataset: Dataset, target: str, scenarios: tuple[Scenario, ...]):
@@ -151,10 +150,16 @@ def evaluate(
     if len(targets) != 1:
         raise ValueError("predictions: expected one target per evaluation")
     prepared = _prepare(dataset, targets[0], scenarios)
-    definitions = {scenario.name: scenario for scenario in scenarios}
+    return _evaluate(checked, dataset, prepared, functions)
+
+
+def _evaluate(predictions: pd.DataFrame, dataset: Dataset, prepared,
+              functions: Mapping[str, Metric]) -> pd.DataFrame:
+    """Score predictions using prevalidated scenario requests and actuals."""
+    definitions = {scenario.name: scenario for scenario, _, _ in prepared}
     expected = {(request.scenario, request.cutoff, date): actuals[date, request.target]
                 for _, request, actuals in prepared for date in request.forecast_dates}
-    for (model, scenario, target), group in checked.groupby(["model", "scenario", "target"], sort=False):
+    for (model, scenario, target), group in predictions.groupby(["model", "scenario", "target"], sort=False):
         if scenario not in definitions:
             raise ValueError(f"predictions: unknown scenario {scenario!r}")
         actual_keys = set()
@@ -168,7 +173,7 @@ def evaluate(
         required = {key for key in expected if key[0] == scenario}
         if actual_keys != required:
             raise ValueError(f"predictions: incomplete model {model!r}, scenario {scenario!r}")
-    return _score(checked, functions, dataset, prepared)
+    return _score(predictions, functions, dataset, prepared)
 
 
 def _convert_to_tuple(values: Iterable[_Item], label: str) -> tuple[_Item, ...]:
@@ -188,7 +193,7 @@ def _convert_models_to_dict(models: Iterable[ForecastAdapter]) -> dict[str, Fore
         raise ValueError("models: expected iterable adapters") from exc
     for adapter in iterator:
         name = getattr(adapter, "name", None)
-        if not isinstance(name, str) or not name or not callable(getattr(adapter, "predict", None)):
+        if not isinstance(name, str) or not name.strip() or not callable(getattr(adapter, "predict", None)):
             raise ValueError(f"Invalid adapter {name!r}: expected a name and a predict method")
         if name in adapters:
             raise ValueError(f"Duplicate adapter name {name!r}")
