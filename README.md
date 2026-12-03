@@ -1,182 +1,370 @@
 # forecast-benchmark
 
-Сравнение прогнозных моделей на исторических сценариях. Один прогон оценивает одну цель в её исходных единицах. Сценарий задаёт один или несколько запусков прогноза и разрешённые окна истории каждого поля.
+Библиотека для сравнения моделей прогнозирования на исторических данных. Эксперимент задаётся сценариями: в какие моменты делать прогноз, какие будущие наблюдения прогнозировать и какую историю разрешено использовать.
+
+`run()` выполняет сценарии для всех моделей и возвращает прогнозы с фактическими значениями и рассчитанные метрики. Один прогон работает с одной целью, например `market.close`. Для другой цели выполняется отдельный прогон.
 
 ## Установка
 
+Требуется Python 3.11 или новее. Из корня репозитория:
+
 ```sh
-pip install -e .
-# Только для соответствующих моделей:
-pip install -e '.[chronos,aurora]'
-pip install -e '.[timestral]'
-pip install -e '.[timesfm]'
+python -m pip install -e .
 ```
 
-Для работы с CUDA требуется подходящая сборка [PyTorch](https://pytorch.org/get-started/locally/) в том же окружении. Для ядра достаточно NumPy и pandas.
+Для ядра и базовых моделей достаточно NumPy и pandas. Зависимости модельных SDK устанавливаются отдельно:
 
-## Минимальный пример
+```sh
+python -m pip install -e '.[chronos]'
+python -m pip install -e '.[timestral]'
+python -m pip install -e '.[timesfm]'
+python -m pip install -e '.[aurora]'
+```
+
+Несколько наборов можно установить вместе, например `'.[chronos,aurora]'`. Для CUDA требуется подходящая сборка [PyTorch](https://pytorch.org/get-started/locally/) в том же окружении.
+
+## Быстрый старт
+
+Пример полностью готов к запуску после базовой установки. Он сравнивает последнее известное значение с линейным трендом. На каждой отсечке модели прогнозируют следующие два наблюдения.
 
 ```python
 from datetime import timedelta
+
 import pandas as pd
-from forecast_benchmark import Dataset, ForecastStep, Scenario, run
+
+from forecast_benchmark import Dataset, Scenario, mae, mse, rolling, run
 from forecast_benchmark.adapters import LastValueAdapter, LinearTrendAdapter
 
-at = pd.to_datetime(["2025-02-03", "2025-02-04", "2025-02-05"])
-market = pd.DataFrame({"close_at": at, "close": [100, 102, 105]})
-dataset = Dataset({"market": market}, {"market": "close_at"})
+at = pd.to_datetime([
+    "2025-02-03", "2025-02-04", "2025-02-05", "2025-02-06",
+    "2025-02-07", "2025-02-10", "2025-02-11",
+])
+market = pd.DataFrame({
+    "close_at": at,
+    "close": [100.0, 102.0, 101.0, 104.0, 103.0, 106.0, 108.0],
+    "volume": [1000, 1200, 1100, 1500, 1300, 1600, 1700],
+})
+dataset = Dataset(
+    tables={"market": market},
+    time_columns={"market": "close_at"},
+)
 scenarios = [
     Scenario(
-        name="daily_forecast",
+        name="daily_two_steps",
         history_windows={"market.close": timedelta(days=30)},
-        steps=[
-            ForecastStep(cutoff=at[0], forecast_dates=[at[1]]),
-            ForecastStep(cutoff=at[1], forecast_dates=[at[2]]),
-        ],
+        steps=rolling(start_date=at[1], end_date=at[4], horizon=2),
     ),
 ]
-report = run(dataset, [LastValueAdapter(), LinearTrendAdapter()],
-             target="market.close", scenarios=scenarios)
+models = [LastValueAdapter(), LinearTrendAdapter()]
+
+report = run(
+    dataset=dataset,
+    models=models,
+    target="market.close",
+    scenarios=scenarios,
+    metrics={"mae": mae, "mse": mse},
+)
 print(report.predictions)
 print(report.metrics)
 ```
 
-## Последовательный прогноз в одном сценарии
+В этом сценарии четыре отсечки: 4, 5, 6 и 7 февраля. На каждой запрашиваются два наблюдения, поэтому на одну модель приходится восемь прогнозов. При переходе к следующей отсечке модель получает уже известные к этому моменту реальные данные. Предыдущие прогнозы в историю не подставляются.
 
-`rolling` запускает модель после каждой существующей строки цели в указанном
-периоде. Обе границы периода включены; `horizon=2` запрашивает следующие две
-существующие строки после каждой отсечки. Прогнозы могут выходить за конец
-периода, если в данных есть факты для оценки.
+Следующие примеры используют `at`, `market`, `dataset`, `scenarios` и `report` из быстрого старта, если не указано иное.
+
+## Подготовка данных
+
+`Dataset` принимает словарь именованных `pandas.DataFrame` и название колонки времени для каждой таблицы. Полная ссылка `market.close` означает колонку `close` таблицы `market`.
+
+Файлы загружаются и подготавливаются кодом эксперимента. Для таблицы цели необходимы:
+
+- уникальные timestamps; при наличии нескольких инструментов сначала выбирается один инструмент или создаются отдельные таблицы;
+- конечные числовые факты на всех запрашиваемых датах прогноза;
+- совместимые часовые пояса в данных и сценариях: timestamps с часовым поясом нельзя смешивать с timestamps без него.
+
+`Dataset` сортирует строки по времени. Даты в сценарии — точные моменты времени. Например, строка `"2025-02-07"` означает полночь, поэтому для данных о закрытии торгов следует использовать соответствующий timestamp закрытия. Библиотека не подбирает его автоматически.
+
+Таблицы могут иметь разные временные индексы. Например, новости используют время публикации, а котировки — время наблюдения цены.
+
+## Сценарии и история
+
+`Scenario` объединяет запуски прогноза под одним именем. У него три основных параметра:
+
+| Параметр | Назначение |
+| --- | --- |
+| `name` | Уникальное имя сценария в прогоне |
+| `history_windows` | Разрешённые поля и длительность истории каждого поля |
+| `steps` | Список `ForecastStep` или расписание `rolling()` |
+
+Для поля с окном `duration` на отсечке `cutoff` доступны строки из интервала `(cutoff - duration, cutoff]`. Окно задаётся длительностью времени, например `timedelta(days=30)`. Неуказанные поля адаптеру недоступны. Каждое поле сохраняет собственную историю и индекс.
+
+### Запуск после каждого наблюдения в периоде
 
 ```python
-from forecast_benchmark import ForecastStep, Scenario, rolling, run
-
-scenario = Scenario(
-    name="month",
+period_scenario = Scenario(
+    name="period",
     history_windows={"market.close": timedelta(days=30)},
-    steps=rolling(start_date=at[0], end_date=at[1], horizon=1),
+    steps=rolling(start_date=at[1], end_date=at[4], horizon=2),
 )
-report = run(dataset, [LastValueAdapter()], target="market.close", scenarios=[scenario])
 ```
 
-Отсечки можно задать явно: `rolling(cutoffs=[at[0], at[1]], horizon=1)`.
-Для произвольных дат задаётся список шагов:
-`steps=[ForecastStep(cutoff=at[0], forecast_dates=[at[2]]), ...]`.
-Каждый шаг получает историю относительно своей отсечки. В `report.predictions`
-каждый прогноз хранится с этой отсечкой, а `report.metrics` объединяет все шаги
-одного сценария для каждой модели. Если для полного горизонта не хватает строк,
-прогон завершается до вызова моделей.
+Обе границы запуска включены. Отсечки выбираются из существующих строк таблицы цели в указанном периоде. `horizon=2` означает следующие две строки строго после каждой отсечки. Для пятницы 7 февраля в примере это понедельник 10 февраля и вторник 11 февраля.
 
-Окна задаются полными ссылками `таблица.колонка`. В адаптер попадают только эти поля в `(cutoff - duration, cutoff]`; `history.series(ref)` возвращает копию Series с индексом времени. Разные поля сохраняют независимые окна и индексы. `time_columns` задаются только Dataset.
+Период ограничивает моменты запуска. Даты прогноза могут выходить за `end_date`. Если для полного горизонта не хватает строк или в периоде нет наблюдений, прогон завершается с ошибкой до первого вызова модели.
 
-Точная семантика шагов, проверки и контракт ответа описаны в [SPEC.md](SPEC.md). В частности, промежуточные шаги SDK соответствуют существующим строкам цели; библиотека не создаёт календарь и не восстанавливает отсутствующие строки.
-
-## Четыре конфигурации на общих сценариях
+### Запуск на выбранных отсечках
 
 ```python
-from datetime import timedelta
-from forecast_benchmark import Dataset, Scenario, run
-from forecast_benchmark.adapters import (
-    AuroraAdapter, Chronos2Adapter, LastValueAdapter, resolve_device,
+selected_scenario = Scenario(
+    name="selected_cutoffs",
+    history_windows={"market.close": timedelta(days=30)},
+    steps=rolling(cutoffs=[at[1], at[3]], horizon=2),
 )
-
-# market и news уже загружены и относятся к нужной акции.
-dataset = Dataset(
-    {"market": market, "news": news},
-    {"market": "close_at", "news": "published_at"},
-)
-scenarios = [Scenario(
-    name="close_30d",
-    cutoff=monday_close,
-    forecast_dates=[wednesday_close],
-    history_windows={
-        "market.close": timedelta(days=30),
-        "market.volume": timedelta(days=30),
-        "news.headline": timedelta(days=7),
-    },
-)]
-device = resolve_device("auto")  # cpu, cuda или cuda:N можно задать явно.
-chronos = Chronos2Adapter.from_pretrained(
-    device=device, past_covariates=["market.volume"],
-)
-# Две конфигурации Aurora используют одни загруженные веса.
-from aurora import load_model
-shared_model = load_model(device=device)
-aurora_numeric = AuroraAdapter(shared_model, name="aurora_numeric")
-aurora_text = AuroraAdapter(
-    shared_model, name="aurora_text", headlines=("news", "headline"),
-)
-report = run(dataset, [LastValueAdapter(), chronos, aurora_numeric, aurora_text],
-             target="market.close", scenarios=scenarios)
 ```
 
-Обычная загрузка адаптера — `from_pretrained(device=...)`. В примере разделения весов Aurora используется продвинутый конструктор с готовой моделью: обёртки определяют её устройство и не перемещают веса. Для двух независимых загрузок можно создать каждую конфигурацию через `from_pretrained`.
+Отсечки используются в переданном порядке и могут находиться между наблюдениями. Для каждой выбираются следующие `horizon` строк цели. Параметр `cutoffs` и границы периода задаются раздельно.
 
-Chronos прогнозирует единственную цель и может читать дополнительные исторические `past_covariates`. Их времена должны совпадать с историей цели по моментам времени, включая эквивалентные часовые пояса. Несовместимые окна дают ошибку до вызова SDK. Признаки не появляются в выходе.
+### Явные даты прогноза
 
-Timestral подключается таким же способом к подготовленным выше `dataset` и `scenarios`:
+```python
+from forecast_benchmark import ForecastStep
+
+explicit_scenario = Scenario(
+    name="explicit_dates",
+    history_windows={"market.close": timedelta(days=30)},
+    steps=[
+        ForecastStep(cutoff=at[1], forecast_dates=[at[2], at[4]]),
+        ForecastStep(cutoff=at[3], forecast_dates=[at[4]]),
+    ],
+)
+```
+
+Отсечки внутри сценария уникальны. В каждом шаге указываются уникальные даты строго после отсечки. Одна дата может прогнозироваться из нескольких отсечек — такие прогнозы учитываются отдельно.
+
+Для сравнения разных окон истории создаются сценарии с разными именами и одинаковыми шагами. Несколько сценариев передаются одним списком в `run(scenarios=[...])`.
+
+Пропущенные строки и календарные даты не восстанавливаются. Шаговые модели продолжают ряд по существующим наблюдениям таблицы цели.
+
+## Результаты и метрики
+
+`run()` возвращает `Report` с двумя таблицами.
+
+`report.predictions` содержит отдельные прогнозы:
+
+| Колонка | Значение |
+| --- | --- |
+| `model` | Имя конфигурации модели |
+| `scenario` | Имя сценария |
+| `cutoff` | Отсечка запуска |
+| `target_at` | Дата прогнозируемого наблюдения |
+| `target` | Полное имя цели |
+| `prediction` | Прогноз |
+| `actual` | Фактическое значение |
+
+`report.metrics` содержит колонки `model`, `scenario`, `target`, `metric`, `value`, `n_scored`. Метрика считается по всем прогнозам одной модели на одном сценарии. `n_scored` — число переданных ей прогнозов. При перекрывающихся горизонтах прогнозы одной даты из разных отсечек остаются отдельными строками.
+
+По умолчанию считается MAE. Набор метрик задаётся словарём `metrics={"mae": mae, "mse": mse}`. MAE выражена в единицах цели, MSE — в квадрате этих единиц.
+
+Для компактного сравнения:
+
+```python
+comparison = report.metrics.pivot(
+    index=["model", "scenario"],
+    columns="metric",
+    values="value",
+)
+print(comparison)
+```
+
+### Повторная оценка
+
+`evaluate()` пересчитывает метрики по готовым прогнозам. Для восстановления контекста требуются те же определения сценариев и тот же снимок данных:
+
+```python
+from forecast_benchmark import evaluate
+
+scores = evaluate(
+    report.predictions,
+    dataset=dataset,
+    scenarios=scenarios,
+    metrics={"mae": mae, "mse": mse},
+)
+```
+
+Функция возвращает таблицу того же формата, что `report.metrics`, без вызова моделей. Она проверяет соответствие дат шагам сценария, полноту прогнозов и совпадение фактов с Dataset.
+
+### Пользовательская метрика
+
+Метрика принимает `Evaluation` и возвращает одно конечное число. Она вызывается один раз для каждой группы модели, сценария и цели.
+
+| Доступ | Содержимое |
+| --- | --- |
+| `evaluation.model`, `evaluation.target` | Имя модели и цель |
+| `evaluation.scenario` | Исходный `Scenario` |
+| `evaluation.predictions` | Таблица `cutoff`, `target_at`, `actual`, `prediction`, отсортированная по отсечке и дате |
+| `evaluation.steps()` | Повторяемый последовательный обход запусков |
+
+Каждый шаг содержит `request`, `history` и таблицу `predictions` с колонками `target_at`, `actual`, `prediction`. История восстанавливается по мере обхода. Таблицы прогнозов и ряды истории выдаются как копии.
+
+Пример оценивает совпадение направления относительно последнего известного значения на каждой отсечке. Отсутствие изменения считается отдельным направлением:
+
+```python
+import numpy as np
+
+from forecast_benchmark import Evaluation
+
+
+def direction_accuracy(evaluation: Evaluation) -> float:
+    correct = 0
+    total = 0
+    for step in evaluation.steps():
+        history = step.history.series(evaluation.target)
+        if history.empty:
+            raise ValueError("direction_accuracy requires target history")
+        previous = float(history.iloc[-1])
+        points = step.predictions
+        predicted = np.sign(points.prediction.to_numpy(dtype=float) - previous)
+        actual = np.sign(points.actual.to_numpy(dtype=float) - previous)
+        correct += int(np.count_nonzero(predicted == actual))
+        total += len(points)
+    return correct / total
+
+
+scores = evaluate(
+    report.predictions,
+    dataset=dataset,
+    scenarios=scenarios,
+    metrics={"mae": mae, "direction_accuracy": direction_accuracy},
+)
+print(scores)
+```
+
+## Выбор моделей
+
+Имена моделей в одном прогоне должны быть непустыми и уникальными. Для сравнения нескольких конфигураций одного адаптера имя задаётся через `name`.
+
+Базовые адаптеры доступны после основной установки:
+
+| Адаптер | Прогноз |
+| --- | --- |
+| `LastValueAdapter()` | Последнее непустое значение цели |
+| `LinearTrendAdapter()` | Линейный тренд по последовательности наблюдений |
+| `MeanAdapter(window_size=None)` | Среднее разрешённой истории |
+| `MedianAdapter(window_size=None)` | Медиана разрешённой истории |
+
+У `MeanAdapter` и `MedianAdapter` параметр `window_size` ограничивает число последних наблюдений внутри уже разрешённой истории. Например, `MeanAdapter(window_size=5, name="mean_5")` использует не более пяти строк.
+
+Модельные адаптеры загружаются через `from_pretrained()`:
+
+| Адаптер | Зависимости | Модель по умолчанию |
+| --- | --- | --- |
+| `Chronos2Adapter` | `.[chronos]` | `amazon/chronos-2` |
+| `TimestralAdapter` | `.[timestral]` | `mistralai/Timestral-209M` |
+| `TimesFM3Adapter` | `.[timesfm]` | `google/timesfm-3.0-pytorch` |
+| `AuroraAdapter` | `.[aurora]` | Загрузчик пакета Aurora |
+
+Например, Chronos можно сравнить с базовой моделью на сценарии из быстрого старта:
+
+```python
+from forecast_benchmark.adapters import Chronos2Adapter
+
+chronos = Chronos2Adapter.from_pretrained(device="cpu")
+chronos_report = run(
+    dataset=dataset,
+    models=[LastValueAdapter(), chronos],
+    target="market.close",
+    scenarios=scenarios,
+    metrics={"mae": mae, "mse": mse},
+)
+```
+
+Загрузка выполняется один раз при создании адаптера. Готовый адаптер используется для всех шагов и сценариев прогона.
+
+### Устройство и веса
+
+`device="cpu"`, `"cuda"` и `"cuda:N"` задают устройство явно. `device="auto"` выбирает CUDA при её доступности в PyTorch, иначе CPU. Значение `"cuda"` означает текущее устройство CUDA. Ошибка явно выбранного CUDA не приводит к автоматическому переключению на CPU.
+
+Timestral и TimesFM-3 также поддерживают `model_id`, `revision`, `cache_dir` и `local_files_only`. Для воспроизводимости в `revision` указывается SHA ревизии весов. Например:
 
 ```python
 from forecast_benchmark.adapters import TimestralAdapter
 
 timestral = TimestralAdapter.from_pretrained(
-    model_id="mistralai/Timestral-209M", device="auto", revision="main",
+    device="cpu",
+    cache_dir="./model-cache",
+)
+```
+
+Для TimesFM-3 используется SDK `timesfm[torch]==3.0.2`. Его веса распространяются по [лицензии для некоммерческого, непроизводственного использования](https://huggingface.co/google/timesfm-3.0-pytorch/blob/main/LICENSE).
+
+### Дополнительные исторические признаки
+
+Chronos, Timestral и TimesFM-3 поддерживают `past_covariates`. Поля должны быть разрешены в сценарии, а их timestamps должны совпадать с историей цели. Одного наличия колонки в Dataset недостаточно.
+
+```python
+feature_scenarios = [
+    Scenario(
+        name="price_and_volume",
+        history_windows={
+            "market.close": timedelta(days=30),
+            "market.volume": timedelta(days=30),
+        },
+        steps=rolling(start_date=at[1], end_date=at[4], horizon=2),
+    ),
+]
+chronos_with_volume = Chronos2Adapter.from_pretrained(
+    device="cpu",
     past_covariates=["market.volume"],
 )
-report = run(dataset, [timestral], target="market.close", scenarios=scenarios)
-```
-
-Для воспроизводимого запуска в `revision` указывается SHA ревизии весов Hugging Face вместо `main`. `cache_dir` задаёт кэш, `local_files_only=True` разрешает загрузку только локальных файлов. Extra `timestral` закрепляет SDK из [официального GitHub](https://github.com/mistralai/timestral/tree/a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff); ревизия SDK и ревизия весов независимы. Адаптер возвращает медиану одной цели с такими же требованиями к историческим признакам, как Chronos. SDK сам размещает входы на устройстве модели и ограничивает контекст последними 32768 наблюдениями; сохраняются его стандартные симметричное усреднение и ограничение неотрицательного прогноза для неотрицательной истории.
-
-`resolve_device("auto")` выбирает CUDA при доступности PyTorch, иначе CPU. Явные `cuda` и `cuda:N` не переключаются на CPU при ошибке. Bare `cuda` означает текущее устройство CUDA. Aurora проверяет фактическое устройство модели; числовые входы и токены текста используют его, результаты возвращаются на CPU. Числовая и текстовая конфигурации могут разделять веса только на одном устройстве. [MODELS.md](MODELS.md) содержит детали загрузки и интеграций.
-
-`report.predictions` включает `model`, `scenario`, `cutoff`, `target_at`, `target`, `prediction`, `actual`. `report.metrics` группирует по модели, сценарию и цели. Метрика получает `Evaluation` со всеми прогнозами данной группы и методом `steps()` для доступа к истории и запросу каждого запуска. Для повторной оценки без инференса требуются тот же Dataset и те же сценарии:
-
-```python
-from forecast_benchmark import evaluate, mae, mse
-scores = evaluate(report.predictions, dataset=dataset, scenarios=scenarios,
-                  metrics={"mae": mae, "mse": mse})
-```
-
-Пример метрики, которой нужен контекст запусков:
-
-```python
-def direction_accuracy(evaluation):
-    correct = []
-    for step in evaluation.steps():
-        previous = step.history.series(evaluation.target).iloc[-1]
-        points = step.predictions
-        correct.extend(((points.prediction - previous) *
-                        (points.actual - previous) > 0).tolist())
-    return sum(correct) / len(correct)
-
-scores = evaluate(report.predictions, dataset=dataset, scenarios=scenarios,
-                  metrics={"direction_accuracy": direction_accuracy})
-```
-
-## TimesFM-3
-
-После установки extra `timesfm` можно использовать ранее подготовленные `dataset` и `scenarios`:
-
-```python
-from forecast_benchmark.adapters import TimesFM3Adapter
-
-timesfm = TimesFM3Adapter.from_pretrained(
-    model_id="google/timesfm-3.0-pytorch",
-    device="cuda:0",
+feature_report = run(
+    dataset=dataset,
+    models=[chronos_with_volume],
+    target="market.close",
+    scenarios=feature_scenarios,
 )
-report = run(dataset, [timesfm], target="market.close", scenarios=scenarios)
 ```
 
-`device="auto"` выбирает доступное устройство; `revision`, `cache_dir` и `local_files_only` управляют загрузкой весов. `TimesFM3Adapter(forecaster)` принимает уже загруженный `timesfm3.TimesFM3Forecaster`. Дополнительные исторические числовые поля задаются через `past_covariates=["market.volume"]` и должны присутствовать в окнах сценария с теми же timestamps, что цель.
+Несовпадающие индексы признаков вызывают ошибку. Будущие значения признаков в адаптер не передаются.
 
-Используется PyTorch API пакета `timesfm[torch]==3.0.2`. Адаптер возвращает медианный прогноз одной цели. SDK сам размещает входы на устройстве модели и ограничивает контекст последними 15360 наблюдениями. Сохраняются настройки обычного `TimesFM3Forecaster`: сортировка квантилей включена, симметричное усреднение и принудительная неотрицательность выключены. Это не настройки `TimesFM3Evaluator` для бенчмарков.
+### Новости в Aurora
 
-Скачиваемые веса TimesFM-3 имеют [лицензию для некоммерческого, непроизводственного использования](https://huggingface.co/google/timesfm-3.0-pytorch/blob/main/LICENSE).
+Aurora может использовать числовую историю вместе с заголовками новостей. В этом примере таблица новостей создаётся явно, а два адаптера используют один загруженный объект модели:
 
-## Офлайн-проверки
+```python
+from aurora import load_model
+from forecast_benchmark.adapters import AuroraAdapter
 
-```sh
-.venv/bin/python -m unittest discover -s tests -v
-git diff --check
+news = pd.DataFrame({
+    "published_at": [at[0], at[1], at[2]],
+    "headline": ["Company update", "Earnings released", "New product announced"],
+})
+text_dataset = Dataset(
+    tables={"market": market, "news": news},
+    time_columns={"market": "close_at", "news": "published_at"},
+)
+text_scenarios = [
+    Scenario(
+        name="with_news",
+        history_windows={
+            "market.close": timedelta(days=30),
+            "news.headline": timedelta(days=7),
+        },
+        steps=rolling(start_date=at[1], end_date=at[4], horizon=2),
+    ),
+]
+shared_model = load_model(device="cpu")
+aurora_numeric = AuroraAdapter(shared_model, name="aurora_numeric")
+aurora_text = AuroraAdapter(
+    shared_model,
+    name="aurora_text",
+    headlines=("news", "headline"),
+)
+text_report = run(
+    dataset=text_dataset,
+    models=[aurora_numeric, aurora_text],
+    target="market.close",
+    scenarios=text_scenarios,
+)
 ```
+
+Все адаптеры шага получают одинаковую разрешённую историю. Конфигурация адаптера определяет, какие её поля используются. В примере `aurora_text` читает заголовки, опубликованные не позже отсечки.
