@@ -1,18 +1,19 @@
 from collections.abc import Callable
 from typing import TypeAlias
 
-import numpy as np
-from numpy.typing import NDArray
+from .evaluation import Evaluation
 
 
-Metric: TypeAlias = Callable[[NDArray[np.float64], NDArray[np.float64]], float]
+Metric: TypeAlias = Callable[[Evaluation], float]
 
 
-def mae(y_true: NDArray[np.float64], y_pred: NDArray[np.float64]) -> float:
-    """Return mean absolute error for aligned observed and predicted values."""
-    return float(abs(y_true - y_pred).mean())
+def mae(evaluation: Evaluation) -> float:
+    """Return mean absolute error across a model's whole scenario."""
+    points = evaluation.predictions
+    return float((points["prediction"] - points["actual"]).abs().mean())
 
 
-def mse(y_true: NDArray[np.float64], y_pred: NDArray[np.float64]) -> float:
-    """Return mean squared error for aligned observed and predicted values."""
-    return float(np.square(y_true - y_pred).mean())
+def mse(evaluation: Evaluation) -> float:
+    """Return mean squared error across a model's whole scenario."""
+    points = evaluation.predictions
+    return float(((points["prediction"] - points["actual"]) ** 2).mean())

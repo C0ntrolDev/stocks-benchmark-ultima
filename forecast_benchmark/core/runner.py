@@ -1,10 +1,11 @@
 from collections.abc import Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass
+from math import isfinite
 from typing import TypeAlias, TypeVar
 
 import pandas as pd
 
-from .contracts import ForecastAdapter, ForecastRequest, Scenario
+from .contracts import ForecastAdapter, ForecastRequest, ForecastStep, Rolling, Scenario
 from .dataset import (
     Dataset,
     _Actuals,
@@ -12,6 +13,7 @@ from .dataset import (
     _check_finite_number,
     _convert_timestamp,
 )
+from .evaluation import Evaluation
 from .metrics import Metric, mae
 
 
@@ -48,23 +50,7 @@ def run(
     scenarios = _convert_to_tuple(scenarios, "scenarios")
     if not scenarios:
         raise ValueError("scenarios: expected at least one Scenario")
-    names = set()
-    dataset._target_times(target)
-    prepared = []
-    for scenario in scenarios:
-        if not isinstance(scenario, Scenario):
-            raise ValueError("scenarios: expected Scenario objects")
-        if scenario.name in names:
-            raise ValueError(f"Duplicate scenario name {scenario.name!r}")
-        names.add(scenario.name)
-        table, _ = dataset._field(target)
-        dataset._check_timezone(table, scenario.cutoff, target)
-        dataset._history_bounds(scenario.cutoff, scenario.history_windows)
-        actuals = dataset._actuals(target, scenario.forecast_dates)
-        future, context_end = dataset._forecast_times(target, scenario.cutoff, scenario.forecast_dates)
-        request = ForecastRequest(scenario.name, scenario.cutoff, target,
-                                  scenario.forecast_dates, future, context_end)
-        prepared.append((scenario, request, actuals))
+    prepared = _prepare(dataset, target, scenarios)
     rows = []
     for scenario, request, actuals in prepared:
         history = dataset.slice(request.cutoff, scenario.history_windows)
@@ -76,17 +62,72 @@ def run(
             except ValueError as exc:
                 raise ValueError(f"{label}: {exc}") from exc
     predictions = pd.DataFrame(rows, columns=PREDICTION_COLUMNS)
-    return Report(predictions, _score(predictions, functions))
+    return Report(predictions, evaluate(predictions, dataset=dataset, scenarios=scenarios,
+                                        metrics=functions))
+
+
+def _prepare(dataset: Dataset, target: str, scenarios: tuple[Scenario, ...]):
+    names = set()
+    target_times = dataset._target_times(target)
+    prepared = []
+    for scenario in scenarios:
+        if not isinstance(scenario, Scenario):
+            raise ValueError("scenarios: expected Scenario objects")
+        if scenario.name in names:
+            raise ValueError(f"Duplicate scenario name {scenario.name!r}")
+        names.add(scenario.name)
+        for step in _resolve_steps(dataset, target, target_times, scenario):
+            table, _ = dataset._field(target)
+            dataset._check_timezone(table, step.cutoff, target)
+            dataset._history_bounds(step.cutoff, scenario.history_windows)
+            actuals = dataset._actuals(target, step.forecast_dates)
+            future, context_end = dataset._forecast_times(target, step.cutoff, step.forecast_dates)
+            request = ForecastRequest(scenario.name, step.cutoff, target,
+                                      step.forecast_dates, future, context_end)
+            prepared.append((scenario, request, actuals))
+    return prepared
+
+
+def _resolve_steps(dataset: Dataset, target: str, target_times: pd.DatetimeIndex,
+                   scenario: Scenario) -> tuple[ForecastStep, ...]:
+    if not isinstance(scenario.steps, Rolling):
+        return scenario.steps
+    schedule = scenario.steps
+    table, _ = dataset._field(target)
+    if schedule.cutoffs is None:
+        dataset._check_timezone(table, schedule.start_date, target)
+        dataset._check_timezone(table, schedule.end_date, target)
+        cutoffs = tuple(target_times[(target_times >= schedule.start_date)
+                                     & (target_times <= schedule.end_date)])
+    else:
+        cutoffs = schedule.cutoffs
+    if not cutoffs:
+        raise ValueError(f"Scenario {scenario.name!r}: rolling has no cutoffs")
+    steps = []
+    for cutoff in cutoffs:
+        dataset._check_timezone(table, cutoff, target)
+        try:
+            first = target_times.searchsorted(cutoff, side="right")
+        except TypeError as exc:
+            raise ValueError(f"Scenario {scenario.name!r}: incompatible cutoff {cutoff}") from exc
+        dates = tuple(target_times[first:first + schedule.horizon])
+        if len(dates) != schedule.horizon:
+            raise ValueError(f"Scenario {scenario.name!r}, cutoff {cutoff}: "
+                             f"need {schedule.horizon} future target rows, found {len(dates)}")
+        steps.append(ForecastStep(cutoff, dates))
+    return tuple(steps)
 
 
 def evaluate(
-    predictions: pd.DataFrame, metrics: Mapping[str, Metric] | None = None
+    predictions: pd.DataFrame, *, dataset: Dataset, scenarios: Iterable[Scenario],
+    metrics: Mapping[str, Metric] | None = None
 ) -> pd.DataFrame:
-    """Recompute metrics from `report.predictions` without running the models.
-
-    Metric functions receive `(y_true, y_pred)` as one-dimensional arrays
-    ordered by `cutoff` and `target_at` within each model, scenario and target.
-    """
+    """Recompute scenario metrics with the original data and scenario context."""
+    if not isinstance(dataset, Dataset):
+        raise ValueError("dataset: expected a Dataset")
+    scenarios = _convert_to_tuple(scenarios, "scenarios")
+    if not scenarios:
+        raise ValueError("scenarios: expected at least one Scenario")
     if not isinstance(predictions, pd.DataFrame) or not predictions.columns.is_unique or set(predictions.columns) != set(PREDICTION_COLUMNS):
         raise ValueError(f"predictions: expected columns {PREDICTION_COLUMNS}")
     checked = predictions.copy()
@@ -103,7 +144,31 @@ def evaluate(
     for field in ("prediction", "actual"):
         for value in checked[field]:
             _check_finite_number(value, field)
-    return _score(checked, _resolve_metrics(metrics))
+    functions = _resolve_metrics(metrics)
+    if checked.empty:
+        return pd.DataFrame(columns=METRIC_COLUMNS)
+    targets = checked["target"].unique()
+    if len(targets) != 1:
+        raise ValueError("predictions: expected one target per evaluation")
+    prepared = _prepare(dataset, targets[0], scenarios)
+    definitions = {scenario.name: scenario for scenario in scenarios}
+    expected = {(request.scenario, request.cutoff, date): actuals[date, request.target]
+                for _, request, actuals in prepared for date in request.forecast_dates}
+    for (model, scenario, target), group in checked.groupby(["model", "scenario", "target"], sort=False):
+        if scenario not in definitions:
+            raise ValueError(f"predictions: unknown scenario {scenario!r}")
+        actual_keys = set()
+        for row in group.itertuples(index=False):
+            key = (scenario, row.cutoff, row.target_at)
+            if key not in expected:
+                raise ValueError(f"predictions: unexpected date for model {model!r}, scenario {scenario!r}, cutoff {row.cutoff}")
+            if row.actual != expected[key]:
+                raise ValueError(f"predictions: actual mismatch for model {model!r}, scenario {scenario!r}, cutoff {row.cutoff}, date {row.target_at}")
+            actual_keys.add(key)
+        required = {key for key in expected if key[0] == scenario}
+        if actual_keys != required:
+            raise ValueError(f"predictions: incomplete model {model!r}, scenario {scenario!r}")
+    return _score(checked, functions, dataset, prepared)
 
 
 def _convert_to_tuple(values: Iterable[_Item], label: str) -> tuple[_Item, ...]:
@@ -177,12 +242,25 @@ def _resolve_metrics(metrics: Mapping[str, Metric] | None) -> dict[str, Metric]:
     return functions
 
 
-def _score(predictions: pd.DataFrame, functions: Mapping[str, Metric]) -> pd.DataFrame:
+def _score(predictions: pd.DataFrame, functions: Mapping[str, Metric], dataset: Dataset,
+           prepared) -> pd.DataFrame:
     rows: list[_MetricRow] = []
+    requests = {}
+    definitions = {}
+    for scenario, request, _ in prepared:
+        definitions[scenario.name] = scenario
+        requests.setdefault(scenario.name, []).append(request)
     for (model, scenario, target), group in predictions.groupby(["model", "scenario", "target"], sort=False):
-        ordered = group.sort_values(["cutoff", "target_at"])
-        y_true = ordered["actual"].to_numpy(dtype=float)
-        y_pred = ordered["prediction"].to_numpy(dtype=float)
+        points = group.sort_values(["cutoff", "target_at"])[["cutoff", "target_at", "actual", "prediction"]].reset_index(drop=True)
+        evaluation = Evaluation(model, target, definitions[scenario], points,
+                                tuple(requests[scenario]), dataset)
         for metric, function in functions.items():
-            rows.append((model, scenario, target, metric, float(function(y_true, y_pred)), len(group)))
+            label = f"Metric {metric!r}, model {model!r}, scenario {scenario!r}"
+            try:
+                value = float(_check_finite_number(function(evaluation), label))
+                if not isfinite(value):
+                    raise ValueError("result is not finite")
+            except Exception as exc:
+                raise ValueError(f"{label}: {exc}") from exc
+            rows.append((model, scenario, target, metric, value, len(group)))
     return pd.DataFrame(rows, columns=METRIC_COLUMNS)

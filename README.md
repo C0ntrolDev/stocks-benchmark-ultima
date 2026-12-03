@@ -1,6 +1,6 @@
 # forecast-benchmark
 
-Сравнение прогнозных моделей на исторических сценариях. Один прогон оценивает одну цель в её исходных единицах. Сценарии задают отсечку, точные даты и разрешённые окна истории каждого поля.
+Сравнение прогнозных моделей на исторических сценариях. Один прогон оценивает одну цель в её исходных единицах. Сценарий задаёт один или несколько запусков прогноза и разрешённые окна истории каждого поля.
 
 ## Установка
 
@@ -44,6 +44,32 @@ report = run(dataset, [LastValueAdapter(), LinearTrendAdapter()],
 print(report.predictions)
 print(report.metrics)
 ```
+
+## Последовательный прогноз в одном сценарии
+
+`rolling` запускает модель после каждой существующей строки цели в указанном
+периоде. Обе границы периода включены; `horizon=2` запрашивает следующие две
+существующие строки после каждой отсечки. Прогнозы могут выходить за конец
+периода, если в данных есть факты для оценки.
+
+```python
+from forecast_benchmark import Dataset, Scenario, rolling, run
+
+scenario = Scenario(
+    name="month",
+    history_windows={"market.close": timedelta(days=30)},
+    steps=rolling(start_date=at[0], end_date=at[1], horizon=1),
+)
+report = run(dataset, [LastValueAdapter()], target="market.close", scenarios=[scenario])
+```
+
+Можно передать отсечки явно: `rolling(cutoffs=[at[0], at[1]], horizon=1)`.
+Для произвольных дат используй
+`steps=[ForecastStep(cutoff=at[0], forecast_dates=[at[2]]), ...]`.
+Каждый шаг получает историю относительно своей отсечки. В `report.predictions`
+каждый прогноз хранится с этой отсечкой, а `report.metrics` объединяет все шаги
+одного сценария для каждой модели. Если для полного горизонта не хватает строк,
+прогон завершается до вызова моделей.
 
 Окна задаются полными ссылками `таблица.колонка`. В адаптер попадают только эти поля в `(cutoff - duration, cutoff]`; `history.series(ref)` возвращает копию Series с индексом времени. Разные поля сохраняют независимые окна и индексы. `time_columns` задаются только Dataset. Цель и расписание больше не передаются через `targets`, `forecasts` и общие окна `run()`.
 
@@ -108,11 +134,25 @@ report = run(dataset, [timestral], target="market.close", scenarios=scenarios)
 
 `resolve_device("auto")` выбирает CUDA при доступности PyTorch, иначе CPU. Явные `cuda` и `cuda:N` не переключаются на CPU при ошибке. Bare `cuda` означает текущее устройство CUDA. Aurora проверяет фактическое устройство модели; числовые входы и токены текста используют его, результаты возвращаются на CPU. Числовая и текстовая конфигурации могут разделять веса только на одном устройстве. [MODELS.md](MODELS.md) содержит детали загрузки и интеграций.
 
-`report.predictions` включает `model`, `scenario`, `cutoff`, `target_at`, `target`, `prediction`, `actual`. `report.metrics` группирует по модели, сценарию и цели. Для повторной оценки без инференса:
+`report.predictions` включает `model`, `scenario`, `cutoff`, `target_at`, `target`, `prediction`, `actual`. `report.metrics` группирует по модели, сценарию и цели. Метрика получает `Evaluation` со всеми прогнозами данной группы и методом `steps()` для доступа к истории и запросу каждого запуска. Для повторной оценки без инференса передай тот же Dataset и сценарии:
 
 ```python
 from forecast_benchmark import evaluate, mae, mse
-scores = evaluate(report.predictions, metrics={"mae": mae, "mse": mse})
+scores = evaluate(report.predictions, dataset=dataset, scenarios=scenarios,
+                  metrics={"mae": mae, "mse": mse})
+```
+
+Пример метрики, которой нужен контекст запусков:
+
+```python
+def direction_accuracy(evaluation):
+    correct = []
+    for step in evaluation.steps():
+        previous = step.history.series(evaluation.target).iloc[-1]
+        points = step.predictions
+        correct.extend(((points.prediction - previous) *
+                        (points.actual - previous) > 0).tolist())
+    return sum(correct) / len(correct)
 ```
 
 ## TimesFM-3

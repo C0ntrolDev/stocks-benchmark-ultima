@@ -5,7 +5,7 @@ from unittest import TestCase
 import numpy as np
 import pandas as pd
 
-from forecast_benchmark import Dataset, Scenario, evaluate, mae, mse, run
+from forecast_benchmark import Dataset, ForecastStep, Scenario, evaluate, mae, mse, rolling, run
 
 MONDAY, TUESDAY, WEDNESDAY, THURSDAY = pd.date_range('2025-02-03', periods=4)
 DAY = timedelta(days=1)
@@ -97,7 +97,10 @@ class BacktestTest(TestCase):
 
     def test_labels_and_chronological_metric_inputs(self):
         calls = []
-        def metric(actual, predicted):
+        def metric(evaluation):
+            points = evaluation.predictions
+            actual = points.actual.to_numpy()
+            predicted = points.prediction.to_numpy()
             self.assertEqual(actual.ndim, 1)
             self.assertEqual(predicted.ndim, 1)
             calls.append((actual.tolist(), predicted.tolist()))
@@ -109,12 +112,16 @@ class BacktestTest(TestCase):
         self.assertEqual(calls, [([105, 109], [100, 110])])
         self.assertEqual(report.predictions.target_at.tolist(), [THURSDAY, WEDNESDAY])
         self.assertEqual(report.metrics.value.tolist(), [-5])
-        self.assertEqual(evaluate(report.predictions).value.tolist(), [3])
+        self.assertEqual(evaluate(report.predictions, dataset=self.dataset,
+                                  scenarios=[self.scenario(dates=(THURSDAY, WEDNESDAY))]).value.tolist(), [3])
 
     def test_mae_mse_and_original_units_for_separate_runs(self):
         report = self.backtest(metrics={'mae': mae, 'mse': mse})
         self.assertEqual(report.metrics.value.tolist(), [1, 1, 2, 4])
-        pd.testing.assert_frame_equal(report.metrics, evaluate(report.predictions, {'mae': mae, 'mse': mse}))
+        pd.testing.assert_frame_equal(report.metrics, evaluate(
+            report.predictions, dataset=self.dataset,
+            scenarios=[self.scenario('tuesday', TUESDAY), self.scenario()],
+            metrics={'mae': mae, 'mse': mse}))
         volume = Model(transform=lambda frame: frame.assign(**{'market.volume': 290000}))
         report = self.backtest(target='market.volume', models=[volume], scenarios=[self.scenario()])
         self.assertEqual(report.predictions.actual.tolist(), [300000])
@@ -206,5 +213,114 @@ class BacktestTest(TestCase):
                    predictions.assign(target_at=MONDAY), predictions.assign(model='')]
         for frame in invalid:
             with self.subTest(frame=frame), self.assertRaises(ValueError):
-                evaluate(frame)
-        self.assertTrue(evaluate(predictions.iloc[:0]).empty)
+                evaluate(frame, dataset=self.dataset,
+                         scenarios=[self.scenario('tuesday', TUESDAY), self.scenario()])
+        self.assertTrue(evaluate(predictions.iloc[:0], dataset=self.dataset,
+                                 scenarios=[self.scenario('tuesday', TUESDAY), self.scenario()]).empty)
+
+    def test_explicit_and_rolling_steps_share_one_scenario_score(self):
+        steps = [ForecastStep(MONDAY, (TUESDAY, WEDNESDAY)),
+                 ForecastStep(TUESDAY, (WEDNESDAY, THURSDAY))]
+        definitions = [steps, rolling(cutoffs=(MONDAY, TUESDAY), horizon=2),
+                       rolling(start_date=MONDAY, end_date=TUESDAY, horizon=2)]
+        for definition in definitions:
+            with self.subTest(definition=definition):
+                model = Model()
+                scenario = Scenario('week', history_windows={'market.close': 2 * DAY},
+                                    steps=definition)
+                report = run(self.dataset, [model], 'market.close', [scenario])
+                self.assertEqual(report.predictions.cutoff.tolist(),
+                                 [MONDAY, MONDAY, TUESDAY, TUESDAY])
+                self.assertEqual(report.predictions.target_at.tolist(),
+                                 [TUESDAY, WEDNESDAY, WEDNESDAY, THURSDAY])
+                self.assertEqual(report.metrics.scenario.tolist(), ['week'])
+                self.assertEqual(report.metrics.n_scored.tolist(), [4])
+                self.assertEqual(report.metrics.value.tolist(), [1.75])
+                self.assertEqual(model.calls[0][0].series('market.close').tolist(), [101])
+                self.assertEqual(model.calls[1][0].series('market.close').tolist(), [101, 102])
+
+    def test_period_cutoffs_use_existing_target_rows_and_include_end(self):
+        sparse = self.market[~self.market['at'].eq(TUESDAY)]
+        dataset = Dataset({'market': sparse}, {'market': 'at'})
+        model = Model()
+        scenario = Scenario('s', history_windows={'market.close': 10 * DAY},
+                            steps=rolling(start_date=MONDAY, end_date=WEDNESDAY, horizon=1))
+        report = run(dataset, [model], 'market.close', [scenario])
+        self.assertEqual(report.predictions.cutoff.tolist(), [MONDAY, WEDNESDAY])
+        self.assertEqual(report.predictions.target_at.tolist(), [WEDNESDAY, THURSDAY])
+
+    def test_invalid_later_rolling_step_fails_before_inference(self):
+        scenario = Scenario('s', history_windows={'market.close': DAY},
+                            steps=rolling(start_date=MONDAY, end_date=THURSDAY, horizon=1))
+        with self.assertRaisesRegex(ValueError, 'need 1 future target rows'):
+            run(self.dataset, [self.model], 'market.close', [scenario])
+        self.assertEqual(self.model.calls, [])
+
+    def test_rolling_and_explicit_step_validation(self):
+        for options in [dict(horizon=0, cutoffs=(MONDAY,)),
+                        dict(horizon=True, cutoffs=(MONDAY,)),
+                        dict(horizon=1, cutoffs=(MONDAY, MONDAY)),
+                        dict(horizon=1, cutoffs=()),
+                        dict(horizon=1, start_date=TUESDAY, end_date=MONDAY),
+                        dict(horizon=1, cutoffs=(MONDAY,), start_date=MONDAY, end_date=TUESDAY)]:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                rolling(**options)
+        with self.assertRaisesRegex(ValueError, 'duplicate cutoff'):
+            Scenario('s', steps=[ForecastStep(MONDAY, (TUESDAY,)),
+                                 ForecastStep(MONDAY, (WEDNESDAY,))])
+        dates = [TUESDAY]
+        step = ForecastStep(MONDAY, dates)
+        dates.append(WEDNESDAY)
+        self.assertEqual(step.forecast_dates, (TUESDAY,))
+
+    def test_context_metric_sees_every_step_and_can_be_recomputed(self):
+        scenario = Scenario('week', history_windows={'market.close': 2 * DAY},
+                            steps=[ForecastStep(MONDAY, (TUESDAY, WEDNESDAY)),
+                                   ForecastStep(TUESDAY, (WEDNESDAY, THURSDAY))])
+        seen = []
+
+        def contextual(evaluation):
+            self.assertEqual(evaluation.scenario, scenario)
+            self.assertEqual(evaluation.model, 'stub')
+            self.assertEqual(evaluation.target, 'market.close')
+            first = list(evaluation.steps())
+            second = list(evaluation.steps())
+            self.assertEqual([step.request.cutoff for step in first], [MONDAY, TUESDAY])
+            self.assertEqual([step.history.series('market.close').tolist() for step in first],
+                             [[101], [101, 102]])
+            self.assertEqual([step.predictions.target_at.tolist() for step in first],
+                             [[TUESDAY, WEDNESDAY], [WEDNESDAY, THURSDAY]])
+            for left, right in zip(first, second):
+                pd.testing.assert_frame_equal(left.predictions, right.predictions)
+            seen.append(evaluation.predictions.copy())
+            altered = evaluation.predictions
+            altered.loc[0, 'prediction'] = -999
+            altered_step = first[0].predictions
+            altered_step.loc[0, 'prediction'] = -999
+            return 7.0
+
+        report = run(self.dataset, [self.model], 'market.close', [scenario],
+                     metrics={'context': contextual, 'mae': mae})
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(report.metrics.value.tolist(), [7.0, 1.75])
+        again = evaluate(report.predictions, dataset=self.dataset, scenarios=[scenario],
+                         metrics={'context': contextual, 'mae': mae})
+        pd.testing.assert_frame_equal(report.metrics, again)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(self.model.calls), 2)
+
+    def test_evaluate_checks_context_and_metric_results(self):
+        scenario = self.scenario()
+        report = run(self.dataset, [self.model], 'market.close', [scenario])
+        for frame in [report.predictions.assign(actual=999),
+                      report.predictions.assign(target_at=THURSDAY),
+                      report.predictions.iloc[:0]]:
+            if frame.empty:
+                continue
+            with self.subTest(frame=frame), self.assertRaises(ValueError):
+                evaluate(frame, dataset=self.dataset, scenarios=[scenario])
+        for result in ('bad', np.nan, np.inf, True):
+            with self.subTest(result=result), self.assertRaisesRegex(
+                    ValueError, "Metric 'bad'.*stub.*monday"):
+                evaluate(report.predictions, dataset=self.dataset, scenarios=[scenario],
+                         metrics={'bad': lambda evaluation: result})
