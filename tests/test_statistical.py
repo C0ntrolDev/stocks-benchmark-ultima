@@ -33,7 +33,7 @@ class StatisticalAdapterTest(TestCase):
                         target: 30 * DAY,
                         ('market.volume' if target == 'market.close' else 'market.close'): DAY})
                     self.assertEqual(report.predictions.target_at.tolist(), list(self.dates[3:][::-1]))
-                    self.assertEqual(report.predictions.target.tolist(), [target, target])
+                    self.assertEqual(report.metrics.anchor.tolist(), [target])
                     self.assertEqual(report.predictions.prediction.tolist(), [expected, expected])
 
     def test_window_counts_observations_and_never_extends_scenario_history(self):
@@ -96,7 +96,14 @@ class StatisticalAdapterTest(TestCase):
         for adapter in ADAPTERS:
             with self.subTest(adapter=adapter):
                 response = adapter().predict(history, request)
-                self.assertEqual(response.columns.tolist(), ['target_at', 'market.close'])
+                self.assertEqual(response.columns.tolist(), ['target_at', 'prediction'])
                 self.assertEqual(response.target_at.tolist(), list(request.forecast_dates))
-                self.assertEqual(response['market.close'].tolist(), [3, 3])
+                self.assertEqual(response['prediction'].tolist(), [3, 3])
                 pd.testing.assert_series_equal(history.series('market.close'), before)
+
+    def test_declared_columns_are_read_only(self):
+        for kind in ADAPTERS:
+            adapter = kind(output_col='value')
+            self.assertEqual(adapter.output_schema, {'value': float})
+            with self.assertRaises(TypeError):
+                adapter.output_schema['value'] = int

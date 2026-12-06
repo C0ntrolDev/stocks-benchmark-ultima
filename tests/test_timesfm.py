@@ -41,7 +41,7 @@ class TimesFM3Test(TestCase):
                 np.testing.assert_array_equal(call.args[0], context)
                 self.assertEqual(call.args[0].dtype, np.float32)
                 self.assertEqual(call.kwargs, {'horizon': 3})
-                self.assertEqual(report.predictions.target.tolist(), [target, target])
+                self.assertEqual(report.metrics.anchor.tolist(), [target])
                 self.assertEqual(report.predictions.target_at.tolist(), [self.dates[4], self.dates[2]])
                 self.assertEqual(report.predictions.prediction.tolist(), [context[-1] + 2, context[-1]])
         reduced = Dataset({'market': self.market.drop(index=3)}, {'market': 'at'})
@@ -127,7 +127,7 @@ class TimesFM3Test(TestCase):
         request = ForecastRequest('s', self.dates[1], 'market.close', self.dates[2:],
                                   self.dates[2:], self.dates[1])
         response = TimesFM3Adapter(self.forecaster).predict(history, request)
-        self.assertEqual(response['market.close'].tolist(), [103, 105, 107])
+        self.assertEqual(response['prediction'].tolist(), [103, 105, 107])
         tensor.detach.return_value.cpu.assert_called_once_with()
         pd.testing.assert_series_equal(history.series('market.close'), before)
 
@@ -185,3 +185,29 @@ class TimesFM3Test(TestCase):
                      ['market.volume', 'market.volume'], ['volume'], [1]):
             with self.subTest(refs=refs), self.assertRaises(ValueError):
                 TimesFM3Adapter(self.forecaster, past_covariates=refs)
+
+    def test_native_quantile_matrix_sparse_positions_and_validation(self):
+        from forecast_benchmark import PinballLoss
+
+        tensor = Mock()
+        levels = {0.9: 'high', 0.1: 'low'}
+        values = np.arange(27).reshape(3, 9)
+        tensor.detach.return_value.cpu.return_value.numpy.return_value = values
+        self.forecaster.predict.side_effect = None
+        self.forecaster.predict.return_value = SimpleNamespace(quantiles=tensor)
+        adapter = TimesFM3Adapter(self.forecaster, quantiles=levels)
+        scenario = Scenario('s', self.dates[1], (self.dates[4], self.dates[2]), {
+            'market.close': 10 * DAY})
+        report = run(self.dataset, [adapter], 'market.close', [scenario],
+                     metrics={'pinball': PinballLoss(levels)})
+        self.assertEqual(self.forecaster.predict.call_args.kwargs, {'horizon': 3, 'return_quantiles': True})
+        self.assertEqual(report.predictions.high.tolist(), [26, 8])
+        self.assertEqual(report.predictions.low.tolist(), [18, 0])
+        tensor.detach.return_value.cpu.assert_called_once_with()
+        for malformed in (values.T, values.astype(str), np.full((3, 9), np.nan)):
+            self.forecaster.predict.return_value = SimpleNamespace(quantiles=malformed)
+            with self.assertRaisesRegex(ValueError, 'timesfm3.*s.*cutoff'):
+                run(self.dataset, [adapter], 'market.close', [scenario], metrics={})
+        for level in (0.25, 0.99):
+            with self.assertRaisesRegex(ValueError, 'unsupported'):
+                TimesFM3Adapter(self.forecaster, quantiles=[level])

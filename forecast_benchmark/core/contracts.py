@@ -1,12 +1,12 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from numbers import Integral
 from types import MappingProxyType
-from typing import Protocol
+from typing import Literal, Protocol
 
 import pandas as pd
 
 from .dataset import History, HistoryWindow, TimestampInput, _check_duration, _convert_timestamp
+from .schema import Schema, _is_integral
 
 
 @dataclass(frozen=True)
@@ -35,37 +35,52 @@ class ForecastStep:
 
 @dataclass(frozen=True)
 class Rolling:
-    horizon: int
+    steps_ahead: int
     cutoffs: tuple[pd.Timestamp, ...] | None = None
     start_date: pd.Timestamp | None = None
     end_date: pd.Timestamp | None = None
+    target_dates: Literal["all", "last"] = "all"
+
+    def __post_init__(self) -> None:
+        count = self.steps_ahead
+        if not _is_integral(count) or count <= 0:
+            raise ValueError("steps_ahead: expected a positive integer")
+        object.__setattr__(self, "steps_ahead", int(count))
+        if not isinstance(self.target_dates, str) or self.target_dates not in ("all", "last"):
+            raise ValueError("target_dates: expected 'all' or 'last'")
+        if self.cutoffs is not None:
+            if self.start_date is not None or self.end_date is not None:
+                raise ValueError("rolling: choose cutoffs or start_date/end_date")
+            if isinstance(self.cutoffs, (str, bytes, Mapping, set, frozenset)):
+                raise ValueError("cutoffs: expected an ordered sequence")
+            try:
+                dates = tuple(_convert_timestamp(value, "cutoffs") for value in self.cutoffs)
+            except TypeError as exc:
+                raise ValueError("cutoffs: expected an ordered sequence") from exc
+            if not dates or len(set(dates)) != len(dates):
+                raise ValueError("cutoffs: expected non-empty unique timestamps")
+            object.__setattr__(self, "cutoffs", dates)
+            return
+        if self.start_date is None or self.end_date is None:
+            raise ValueError("rolling: provide cutoffs or both start_date and end_date")
+        start = _convert_timestamp(self.start_date, "start_date")
+        end = _convert_timestamp(self.end_date, "end_date")
+        if (start.tz is None) != (end.tz is None) or start > end:
+            raise ValueError("rolling: incompatible or reversed period boundaries")
+        object.__setattr__(self, "start_date", start)
+        object.__setattr__(self, "end_date", end)
 
 
-def rolling(*, horizon: int, cutoffs: Sequence[TimestampInput] | None = None,
-            start_date: TimestampInput | None = None,
-            end_date: TimestampInput | None = None) -> Rolling:
-    """Describe forecasts after explicit cutoffs or every target row in a period."""
-    if isinstance(horizon, bool) or not isinstance(horizon, Integral) or horizon <= 0:
-        raise ValueError("horizon: expected a positive integer")
-    if cutoffs is not None:
-        if start_date is not None or end_date is not None:
-            raise ValueError("rolling: choose cutoffs or start_date/end_date")
-        if isinstance(cutoffs, (str, bytes, Mapping, set, frozenset)):
-            raise ValueError("cutoffs: expected an ordered sequence")
-        try:
-            dates = tuple(_convert_timestamp(value, "cutoffs") for value in cutoffs)
-        except TypeError as exc:
-            raise ValueError("cutoffs: expected an ordered sequence") from exc
-        if not dates or len(set(dates)) != len(dates):
-            raise ValueError("cutoffs: expected non-empty unique timestamps")
-        return Rolling(int(horizon), cutoffs=dates)
-    if start_date is None or end_date is None:
-        raise ValueError("rolling: provide cutoffs or both start_date and end_date")
-    start = _convert_timestamp(start_date, "start_date")
-    end = _convert_timestamp(end_date, "end_date")
-    if (start.tz is None) != (end.tz is None) or start > end:
-        raise ValueError("rolling: incompatible or reversed period boundaries")
-    return Rolling(int(horizon), start_date=start, end_date=end)
+def rolling(
+    *,
+    steps_ahead: int,
+    cutoffs: Sequence[TimestampInput] | None = None,
+    start_date: TimestampInput | None = None,
+    end_date: TimestampInput | None = None,
+    target_dates: Literal["all", "last"] = "all",
+) -> Rolling:
+    """Describe forecasts over observed anchor rows following each cutoff."""
+    return Rolling(steps_ahead, cutoffs, start_date, end_date, target_dates)
 
 
 @dataclass(frozen=True)
@@ -114,7 +129,7 @@ class Scenario:
 class ForecastRequest:
     scenario: str
     cutoff: pd.Timestamp
-    target: str
+    anchor: str
     forecast_dates: tuple[pd.Timestamp, ...]
     future_index: tuple[pd.Timestamp, ...]
     context_end: pd.Timestamp | None
@@ -123,5 +138,8 @@ class ForecastRequest:
 class ForecastAdapter(Protocol):
     @property
     def name(self) -> str: ...
+
+    @property
+    def output_schema(self) -> Schema: ...
 
     def predict(self, history: History, request: ForecastRequest, /) -> pd.DataFrame: ...

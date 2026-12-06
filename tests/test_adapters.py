@@ -68,3 +68,14 @@ class AdapterTest(TestCase):
             scenario = Scenario('s', self.dates[2], (self.dates[4],), {'market.close': 10 * DAY})
             with self.subTest(value=value), self.assertRaises(ValueError):
                 run(dataset, [LinearTrendAdapter()], 'market.close', [scenario])
+
+    def test_explicit_series_and_output_column(self):
+        from forecast_benchmark import MAE
+        from forecast_benchmark.adapters import MeanAdapter, MedianAdapter
+
+        scenario = Scenario('s', self.dates[2], self.dates[3:], {'market.volume': 10 * DAY})
+        models = [kind(series='market.volume', output_col='volume') for kind in
+                  (LastValueAdapter, LinearTrendAdapter, MeanAdapter, MedianAdapter)]
+        report = run(self.dataset, models, 'market.close', [scenario], metrics={'error': MAE('volume')})
+        self.assertEqual(report.predictions.volume.tolist(), [250, 250, 200, 150, 300, 300, 300, 300])
+        self.assertEqual(report.actuals.actual.tolist(), [200, 300])

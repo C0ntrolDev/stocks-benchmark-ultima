@@ -108,3 +108,35 @@ class ChronosTest(TestCase):
                 Chronos2Adapter(self.pipeline, past_covariates=refs)
         with self.assertRaises(TypeError):
             Chronos2Adapter(self.pipeline, joint=True)
+
+    def test_arbitrary_quantiles_in_requested_order_and_fluent_reuse(self):
+        from forecast_benchmark import MAE
+
+        tensor = Mock()
+        tensor.detach.return_value.cpu.return_value.numpy.return_value = np.array([
+            [[104, 100], [106, 102]]])
+        self.pipeline.predict_quantiles.return_value = ([tensor], None)
+        adapter = Chronos2Adapter(self.pipeline, quantiles=(0.73, 0.19), series='market.open')
+        dataset = Dataset({'market': self.market}, {'market': 'at'})
+        scenario = Scenario('s', self.dates[1], (self.dates[3],), {'market.open': 10 * DAY})
+        high = adapter.select('q0.73').named('high')
+        low = adapter.drop('q0.73').rename({'q0.19': 'low'}).named('low')
+        with self.assertRaises(TypeError):
+            adapter.output_schema['new'] = int
+        report = run(dataset, [high, low], 'market.close', [scenario], metrics={
+            'high': MAE('q0.73'), 'low': MAE('low')}, strict_metrics=False)
+        self.assertEqual(adapter.output_schema, {'q0.73': float, 'q0.19': float})
+        self.assertEqual(report.predictions.loc[0, 'q0.73'], 106)
+        self.assertEqual(report.predictions.loc[1, 'low'], 102)
+        for call in self.pipeline.predict_quantiles.call_args_list:
+            self.assertEqual(call.kwargs, {'prediction_length': 2, 'quantile_levels': [0.73, 0.19]})
+            np.testing.assert_array_equal(call.args[0], [[[99, 101]]])
+        self.assertEqual(tensor.detach.return_value.cpu.call_count, 2)
+
+    def test_invalid_quantile_configuration(self):
+        for values in ((), [0], [1], [True], [np.bool_(True)], [np.inf], [np.nan],
+                       [0.2, 0.2], {0.1: 'target_at'}, {0.1: 'q', 0.2: 'q'},
+                       [0.12345671, 0.12345672], {0.1: ''}, {0.1: []}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                Chronos2Adapter(self.pipeline, quantiles=values)
+        self.pipeline.predict_quantiles.assert_not_called()

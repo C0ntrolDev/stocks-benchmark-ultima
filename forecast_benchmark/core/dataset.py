@@ -1,9 +1,6 @@
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
-from decimal import Decimal
-from math import isfinite
-from numbers import Real
 from typing import TypeAlias
 
 import numpy as np
@@ -12,8 +9,6 @@ import pandas as pd
 
 TimestampInput: TypeAlias = date | str | np.datetime64
 HistoryWindow: TypeAlias = timedelta | pd.Timedelta
-_NumericValue: TypeAlias = Real | Decimal
-_Actuals: TypeAlias = dict[tuple[pd.Timestamp, str], _NumericValue]
 
 
 class Dataset:
@@ -21,7 +16,7 @@ class Dataset:
 
     Pass `tables={"market": quotes}` and `time_columns={"market": "close_at"}`
     to use `close_at` for both history slices and exact forecast-date lookups.
-    Each target needs one finite observed value on every requested date.
+    The anchor table supplies the existing timestamps of the backtest.
     """
 
     def __init__(
@@ -45,13 +40,15 @@ class Dataset:
 
             observed = _convert_time_column(frame[observed_column], f"{name}.{observed_column}")
             order = observed.argsort(kind="stable")
-            self._tables[name] = _Table(frame.iloc[order].copy(), observed.take(order))
+            sorted_frame = frame.iloc[order].copy()
+            sorted_frame.columns = frame.columns.copy(deep=True)
+            self._tables[name] = _Table(sorted_frame, observed.take(order), observed_column)
 
     def _field(self, ref: str) -> tuple["_Table", str]:
         if not isinstance(ref, str):
             raise ValueError(f"{ref!r}: expected table.column")
         name, _, column = ref.partition(".")
-        if name not in self._tables or column not in self._tables[name].frame.columns:
+        if not name or not column or name not in self._tables or column not in self._tables[name].frame.columns:
             raise ValueError(f"{ref}: unknown table or column")
         return self._tables[name], column
 
@@ -74,7 +71,8 @@ class Dataset:
             fields[ref] = pd.Series(values, index=observed, name=ref)
         return History(fields)
 
-    def _history_bounds(self, cutoff: pd.Timestamp, history_windows: Mapping[str, HistoryWindow]):
+    def _history_bounds(self, cutoff: pd.Timestamp,
+                        history_windows: Mapping[str, HistoryWindow]) -> dict[str, pd.Timestamp]:
         bounds = {}
         for ref, duration in history_windows.items():
             table, _ = self._field(ref)
@@ -87,56 +85,119 @@ class Dataset:
         return bounds
 
     @staticmethod
-    def _check_timezone(table: "_Table", timestamp: pd.Timestamp, label: str) -> None:
-        if len(table.observed) and (table.observed.tz is None) != (timestamp.tz is None):
+    def _check_timezone(table: "_Table", timestamp: pd.Timestamp, label: str, *, allow_empty: bool = True) -> None:
+        if allow_empty and table.observed.empty:
+            return
+        if (table.observed.tz is None) != (timestamp.tz is None):
             raise ValueError(f"{label}: incompatible time zone for {timestamp}")
 
-    def _target_times(self, target: str) -> pd.DatetimeIndex:
-        table, _ = self._field(target)
+    def _get_table(self, name: str) -> "_Table":
+        if not isinstance(name, str) or name not in self._tables:
+            raise ValueError(f"Unknown table {name!r}")
+        return self._tables[name]
+
+    def _unique_table(self, table_name: str, label: str) -> "_Table":
+        table = self._get_table(table_name)
         if not table.observed.is_unique:
             repeated = table.observed[table.observed.duplicated()][0]
-            raise ValueError(f"{target} at {repeated}: ambiguous target timestamp")
-        return table.observed
+            raise ValueError(f"{label} at {repeated}: ambiguous timestamp")
+        return table
 
-    def _forecast_times(self, target: str, cutoff: pd.Timestamp,
-                        dates: Collection[pd.Timestamp]):
-        times = self._target_times(target)
-        table, _ = self._field(target)
-        self._check_timezone(table, cutoff, target)
-        future = times[(times > cutoff) & (times <= max(dates))]
-        past = times[times <= cutoff]
-        return tuple(future), past[-1] if len(past) else None
+    def _anchor_times(self, anchor: str) -> pd.DatetimeIndex:
+        self._field(anchor)
+        return self._unique_table(anchor.partition(".")[0], anchor).observed
 
-    def _actuals(self, target: str, dates: Collection[pd.Timestamp]) -> _Actuals:
-        table, column = self._field(target)
-        relevant = table.observed.isin(dates)
-        observed = table.observed[relevant]
-        rows = table.frame.loc[relevant].set_axis(observed)
-        actuals: _Actuals = {}
-        for target_at in dates:
-            if target_at not in observed:
-                raise ValueError(f"{target} at {target_at}: missing actual")
-            actuals[target_at, target] = _check_finite_number(
-                rows.at[target_at, column], f"{target} at {target_at}")
-        return actuals
+    def _forecast_times(self, anchor: str, cutoff: pd.Timestamp,
+                        dates: Collection[pd.Timestamp]) -> tuple[tuple[pd.Timestamp, ...], pd.Timestamp | None]:
+        times = self._anchor_times(anchor)
+        table, _ = self._field(anchor)
+        self._check_timezone(table, cutoff, anchor)
+        if times.empty:
+            return (), None
+        first = self._window_position(table, cutoff, anchor, "cutoff")
+        last = self._window_position(table, max(dates), anchor, "target_at")
+        return tuple(times[first:last]), times[first - 1] if first else None
+
+    def table(self, name: str) -> pd.DataFrame:
+        """Return a copy sorted by the table's observation time."""
+        return self._get_table(name).copy_rows(slice(None))
+
+    def row_at(self, table: str, timestamp: TimestampInput | None) -> pd.Series | None:
+        """Return the unique row at an exact observation time, or None for a None timestamp."""
+        if timestamp is None:
+            return None
+        return self.rows_at(table, (timestamp,)).iloc[0].copy()
+
+    def rows_at(self, table: str, dates: Collection[TimestampInput]) -> pd.DataFrame:
+        """Return exact observations in the order of the requested dates."""
+        data = self._unique_table(table, table)
+        if not isinstance(dates, Collection) or isinstance(dates, (str, bytes)):
+            raise ValueError(f"{table}: expected a collection of dates")
+        positions = []
+        for date in dates:
+            timestamp = _convert_timestamp(date, table)
+            self._check_timezone(data, timestamp, table, allow_empty=False)
+            try:
+                positions.append(data.observed.get_loc(timestamp))
+            except KeyError as exc:
+                raise ValueError(f"{table} at {timestamp}: missing actual row") from exc
+        return data.copy_rows(positions)
+
+    def window(self, table: str, *, after: TimestampInput | None = None,
+               through: TimestampInput | None = None) -> pd.DataFrame:
+        """Return observations in (after, through], with None for an open bound."""
+        data = self._get_table(table)
+        start = self._window_position(data, after, table, "after") if after is not None else None
+        end = self._window_position(data, through, table, "through") if through is not None else None
+        return data.copy_rows(slice(start, end))
+
+    def _window_position(self, table: "_Table", bound: TimestampInput, name: str, side: str) -> int:
+        label = f"{name} {side}"
+        timestamp = _convert_timestamp(bound, label)
+        self._check_timezone(table, timestamp, label, allow_empty=False)
+        observed = table.observed
+        if observed.empty or timestamp < observed[0]:
+            return 0
+        if timestamp >= observed[-1]:
+            return len(observed)
+        # Floor to the index unit so the right insertion point includes every observation at the bound.
+        return observed.searchsorted(timestamp.as_unit(observed.unit), side="right")
 
 
 class History:
     """Limited independent field histories. Reads return defensive copies."""
 
     def __init__(self, fields: Mapping[str, pd.Series]) -> None:
-        self.__fields = {ref: values.copy(deep=True) for ref, values in fields.items()}
+        self.__fields = {ref: _copy_series(values) for ref, values in fields.items()}
+
+    @property
+    def fields(self) -> frozenset[str]:
+        return frozenset(self.__fields)
+
+    def __contains__(self, ref: str) -> bool:
+        return ref in self.__fields
 
     def series(self, ref: str) -> pd.Series:
         if ref not in self.__fields:
             raise ValueError(f"{ref}: missing history field")
-        return self.__fields[ref].copy(deep=True)
+        return _copy_series(self.__fields[ref])
+
+
+def _copy_series(values: pd.Series) -> pd.Series:
+    return values.copy(deep=True).set_axis(values.index.copy(deep=True))
 
 
 @dataclass
 class _Table:
     frame: pd.DataFrame
     observed: pd.DatetimeIndex
+    time_column: str
+
+    def copy_rows(self, rows: slice | list[int]) -> pd.DataFrame:
+        frame = self.frame.iloc[rows].copy()
+        frame.index = self.observed[rows].copy(deep=True, name=self.time_column)
+        frame.columns = self.frame.columns.copy(deep=True)
+        return frame
 
 
 def _convert_time_column(values: pd.Series, label: str) -> pd.DatetimeIndex:
@@ -171,13 +232,3 @@ def _check_duration(value: object, label: str) -> HistoryWindow:
     if isinstance(value, (timedelta, pd.Timedelta)) and value > timedelta(0):
         return value
     raise ValueError(f"{label}: expected a positive duration")
-
-
-def _check_finite_number(value: object, label: str) -> _NumericValue:
-    if isinstance(value, (Real, Decimal)) and not isinstance(value, bool):
-        try:
-            if isfinite(value):
-                return value
-        except (OverflowError, ValueError):
-            pass
-    raise ValueError(f"{label}: expected a finite number, got {value!r}")

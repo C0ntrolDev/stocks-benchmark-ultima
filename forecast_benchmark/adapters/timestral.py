@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from importlib import import_module
 from pathlib import Path
 from typing import Protocol, Self
@@ -6,70 +6,67 @@ from typing import Protocol, Self
 import numpy as np
 import pandas as pd
 
+from ..core.adapter import Adapter
 from ..core.contracts import ForecastRequest
 from ..core.dataset import History
-from ._series import _numeric_series, _prepare_series, _same_dates
+from ._quantiles import _Quantiles, _forecast_array, _output_quantiles
+from ._series import _aligned_covariates, _covariate_refs, _prepare_series, _validate_series
 from .device import resolve_device
+
+
+_LEVELS = (0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5,
+           0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 0.99)
 
 
 class _Forecaster(Protocol):
     def forecast(self, context, *, prediction_length: int, past_covariates=None): ...
 
 
-class TimestralAdapter:
-    """Single-target Timestral median with aligned historical numeric covariates."""
+class TimestralAdapter(Adapter):
+    """Single-series forecasts with aligned historical numeric covariates."""
 
     def __init__(self, forecaster: _Forecaster, *, name: str = "timestral",
-                 past_covariates: Iterable[str] = ()) -> None:
-        if isinstance(past_covariates, (str, bytes, Mapping, set, frozenset)):
-            raise ValueError("past_covariates: expected ordered full field references")
-        try:
-            refs = tuple(past_covariates)
-        except TypeError as exc:
-            raise ValueError("past_covariates: expected ordered full field references") from exc
-        if any(not isinstance(ref, str) or not all(ref.partition(".")[::2]) for ref in refs):
-            raise ValueError("past_covariates: expected table.column names")
-        if len(set(refs)) != len(refs):
-            raise ValueError("past_covariates: duplicate field")
-        self.name, self._forecaster, self._past_covariates = name, forecaster, refs
+                 past_covariates: Iterable[str] = (), series: str | None = None,
+                 output_col: str = "prediction", quantiles: _Quantiles | None = None) -> None:
+        self._quantiles = _output_quantiles(quantiles, output_col, _LEVELS)
+        super().__init__(name, {column: float for _, column in self._quantiles})
+        self._forecaster = forecaster
+        self._past_covariates = _covariate_refs(past_covariates)
+        self._series = _validate_series(series)
+        self._median_only = quantiles is None
 
     @classmethod
-    def from_pretrained(cls, *, model_id: str = "mistralai/Timestral-209M", device: str = "cpu",
-                        name: str = "timestral", revision: str | None = None,
-                        cache_dir: str | Path | None = None, local_files_only: bool = False,
-                        past_covariates: Iterable[str] = ()) -> Self:
+    def from_pretrained(cls, *, model_id: str = "mistralai/Timestral-209M",
+                        device: str = "cpu", name: str = "timestral",
+                        revision: str | None = None, cache_dir: str | Path | None = None,
+                        local_files_only: bool = False, past_covariates: Iterable[str] = (),
+                        series: str | None = None, output_col: str = "prediction",
+                        quantiles: _Quantiles | None = None) -> Self:
         device = resolve_device(device)
         sdk = import_module("timestral")
         forecaster = sdk.TimestralForecaster.from_pretrained(
             model_id, device=device, revision=revision, cache_dir=cache_dir,
             local_files_only=local_files_only)
-        return cls(forecaster, name=name, past_covariates=past_covariates)
+        return cls(forecaster, name=name, past_covariates=past_covariates, series=series,
+                   output_col=output_col, quantiles=quantiles)
 
     def predict(self, history: History, request: ForecastRequest) -> pd.DataFrame:
-        if request.target in self._past_covariates:
-            raise ValueError("past_covariates overlap requested target")
-        context, positions = _prepare_series(history, request, dtype=np.float32)
-        covariates = []
-        target_dates = history.series(request.target).index
-        for ref in self._past_covariates:
-            series, values = _numeric_series(history, ref, dtype=np.float32)
-            if not _same_dates(target_dates, series.index):
-                raise ValueError(f"{ref}: history timestamps must match {request.target}")
-            covariates.append(values)
+        ref = self._series or request.anchor
+        dates, context, positions = _prepare_series(history, request, ref, dtype=np.float32)
+        covariates = _aligned_covariates(history, ref, dates, self._past_covariates)
         kwargs = {}
         if covariates:
-            kwargs["past_covariates"] = np.stack(covariates)[None, :, :]
+            kwargs["past_covariates"] = np.stack(tuple(covariates.values()))[None, :, :]
         horizon = len(request.future_index)
         forecast = self._forecaster.forecast(
             context.reshape(1, 1, -1), prediction_length=horizon, **kwargs)
-        if not hasattr(forecast, "median"):
+        if self._median_only and not hasattr(forecast, "median"):
             raise ValueError("expected forecast.median")
-        median = forecast.median
-        if hasattr(median, "detach"):
-            median = median.detach().cpu().numpy()
-        median = np.asarray(median)
-        if (median.shape != (1, 1, horizon) or median.dtype.kind not in "iuf"
-                or not np.isfinite(median).all()):
-            raise ValueError(f"unexpected or non-finite forecast shape: {median.shape}")
-        return pd.DataFrame({"target_at": request.forecast_dates,
-                             request.target: median[0, 0, positions]})
+        if not self._median_only and not callable(getattr(forecast, "quantile", None)):
+            raise ValueError("expected forecast.quantile")
+        forecasts = {}
+        for level, column in self._quantiles:
+            result = forecast.median if self._median_only else forecast.quantile(level)
+            values = _forecast_array(result, (1, 1, horizon))
+            forecasts[column] = values[0, 0, positions]
+        return pd.DataFrame({"target_at": request.forecast_dates, **forecasts})

@@ -39,7 +39,7 @@ class TimestralTest(TestCase):
         self.forecaster.forecast.return_value.median = np.array([[[230000, 250000, 270000]]])
         report = self.backtest(target='market.volume')
         np.testing.assert_array_equal(self.forecaster.forecast.call_args.args[0], [[[200, 220]]])
-        self.assertEqual(report.predictions.target.tolist(), ['market.volume', 'market.volume'])
+        self.assertEqual(report.metrics.anchor.tolist(), ['market.volume'])
         self.assertEqual(report.predictions.prediction.tolist(), [270000, 230000])
 
     def test_unrequested_intermediate_row_is_still_forecast(self):
@@ -200,3 +200,30 @@ class TimestralTest(TestCase):
                      {'market.open'}, {'market.open': 1}):
             with self.subTest(refs=refs), self.assertRaisesRegex(ValueError, 'past_covariates'):
                 TimestralAdapter(self.forecaster, past_covariates=refs)
+
+    def test_native_quantile_accessor_validates_all_steps(self):
+        from forecast_benchmark import PinballLoss
+
+        output = Mock()
+        tensor = Mock()
+        tensor.detach.return_value.cpu.return_value.numpy.return_value = np.array([[[101, 103, 105]]])
+        output.quantile.side_effect = {0.01: tensor, 0.99: np.array([[[105, 107, 109]]])}.__getitem__
+        self.forecaster.forecast.return_value = output
+        quantiles = {0.01: 'q0.01', 0.99: 'q0.99'}
+        adapter = TimestralAdapter(self.forecaster, quantiles=tuple(quantiles))
+        scenario = Scenario('s', self.dates[1], (self.dates[4], self.dates[2]), {
+            'market.close': 10 * DAY})
+        report = run(self.dataset, [adapter], 'market.close', [scenario],
+                     metrics={'pinball': PinballLoss(quantiles)})
+        self.assertEqual([call.args for call in output.quantile.call_args_list], [(0.01,), (0.99,)])
+        self.assertEqual(report.predictions['q0.01'].tolist(), [105, 101])
+        self.assertEqual(report.predictions['q0.99'].tolist(), [109, 105])
+        tensor.detach.return_value.cpu.assert_called_once_with()
+        for invalid in (np.ones((3, 1, 1)), np.full((1, 1, 3), True),
+                        np.array([[[1, np.inf, 3]]])):
+            output.quantile.side_effect = None
+            output.quantile.return_value = invalid
+            with self.assertRaisesRegex(ValueError, 'timestral.*s.*cutoff'):
+                run(self.dataset, [adapter], 'market.close', [scenario], metrics={})
+        with self.assertRaisesRegex(ValueError, 'unsupported'):
+            TimestralAdapter(self.forecaster, quantiles=[0.6, 0.92])

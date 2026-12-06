@@ -5,9 +5,11 @@ from typing import Any, Protocol, Self
 import numpy as np
 import pandas as pd
 
+from ..core.adapter import Adapter
 from ..core.contracts import ForecastRequest
 from ..core.dataset import History
-from ._series import _prepare_series
+from ._quantiles import _Quantiles, _forecast_array, _output_quantiles
+from ._series import _prepare_series, _validate_series
 from .device import resolve_device
 
 
@@ -19,7 +21,7 @@ class _AuroraModel(Protocol):
     def generate(self, **kwargs: object) -> Any: ...
 
 
-class AuroraAdapter:
+class AuroraAdapter(Adapter):
     """Aurora samples for one target, optionally conditioned on headlines.
 
     Load placement belongs to from_pretrained; wrapping a model never moves it.
@@ -34,6 +36,9 @@ class AuroraAdapter:
         device: str | None = None,
         num_samples: int = 20,
         inference_token_len: int = 48,
+        series: str | None = None,
+        output_col: str = "prediction",
+        quantiles: _Quantiles | None = None,
     ) -> None:
         if num_samples <= 0 or inference_token_len <= 0:
             raise ValueError("Aurora sample count and token length must be positive")
@@ -45,7 +50,10 @@ class AuroraAdapter:
         if headlines is not None and (not isinstance(headlines, tuple) or len(headlines) != 2
                                       or any(not isinstance(value, str) or not value for value in headlines)):
             raise ValueError("headlines: expected (table, column)")
-        self.name = name
+        self._quantiles = _output_quantiles(quantiles, output_col)
+        super().__init__(name, {column: float for _, column in self._quantiles})
+        self._series = _validate_series(series)
+        self._median_only = quantiles is None
         self._model = model
         self._model.eval()
         self._headlines = headlines
@@ -62,6 +70,9 @@ class AuroraAdapter:
         headlines: tuple[str, str] | None = None,
         num_samples: int = 20,
         inference_token_len: int = 48,
+        series: str | None = None,
+        output_col: str = "prediction",
+        quantiles: _Quantiles | None = None,
     ) -> Self:
         """Load weights once, using the same device policy as Chronos-2."""
         device = resolve_device(device)
@@ -70,11 +81,12 @@ class AuroraAdapter:
         return cls(
             model, device=device,
             name=name, headlines=headlines, num_samples=num_samples,
-            inference_token_len=inference_token_len,
+            inference_token_len=inference_token_len, series=series, output_col=output_col,
+            quantiles=quantiles,
         )
 
     def predict(self, history: History, request: ForecastRequest) -> pd.DataFrame:
-        context, positions = _prepare_series(history, request, dtype=np.float32)
+        _, context, positions = _prepare_series(history, request, self._series or request.anchor, dtype=np.float32)
         # Verify ownership again if external code moved shared weights.
         if _canonical_device(_model_device(self._model)) != _canonical_device(self._device):
             raise ValueError("Aurora model device changed after adapter construction")
@@ -85,11 +97,15 @@ class AuroraAdapter:
             inputs=torch.as_tensor(context.reshape(1, -1), device=self._device),
             max_output_length=horizon, num_samples=self._num_samples,
             inference_token_len=self._inference_token_len, **text_inputs)
-        paths = np.asarray(samples.detach().cpu().numpy(), dtype=float)
-        if paths.shape != (1, self._num_samples, horizon) or not np.isfinite(paths).all():
-            raise ValueError(f"unexpected or non-finite forecast shape: {paths.shape}")
-        return pd.DataFrame({"target_at": request.forecast_dates,
-                             request.target: np.median(paths[0], axis=0)[positions]})
+        paths = _forecast_array(samples, (1, self._num_samples, horizon))
+        if self._median_only:
+            forecasts = {self._quantiles[0][1]: np.median(paths[0], axis=0)[positions]}
+        else:
+            forecasts = {
+                name: np.quantile(paths[0], level, axis=0)[positions]
+                for level, name in self._quantiles
+            }
+        return pd.DataFrame({"target_at": request.forecast_dates, **forecasts})
 
     def _tokenize_headlines(self, history: History) -> dict[str, object]:
         if self._headlines is None:

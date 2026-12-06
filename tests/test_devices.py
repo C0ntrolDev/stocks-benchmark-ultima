@@ -177,3 +177,26 @@ class DeviceTest(TestCase):
                           {'market': 'at', 'news': 'at'})
         history = dataset.slice(dates[0], self.scenario.history_windows)
         self.assertTrue(history.series('news.headline').empty)
+
+    def test_aurora_quantiles_over_samples_preserve_device_and_history(self):
+        from forecast_benchmark import ForecastRequest
+
+        model, torch = Model('cuda:1'), Mock()
+        tensor = model.generate.return_value
+        torch.as_tensor.side_effect = lambda values, *, device: values
+        adapter = AuroraAdapter(model, device='cuda:1', num_samples=2,
+                                quantiles={0.25: 'lower', 0.75: 'upper'})
+        request = ForecastRequest('s', self.dates[0], 'market.close', (self.dates[2],),
+                                  self.dates[1:], self.dates[0])
+        history = self.dataset.slice(request.cutoff, self.scenario.history_windows)
+        before = history.series(request.anchor)
+        with patch('forecast_benchmark.adapters.aurora.import_module', return_value=torch):
+            response = adapter.named('band').predict(history, request)
+        self.assertEqual(response.columns.tolist(), ['target_at', 'lower', 'upper'])
+        self.assertEqual(response.lower.tolist(), [105.5])
+        self.assertEqual(response.upper.tolist(), [108.5])
+        self.assertEqual(torch.as_tensor.call_args.kwargs['device'], 'cuda:1')
+        self.assertEqual(model.generate.call_args.kwargs['max_output_length'], 2)
+        tensor.detach.return_value.cpu.assert_called_once_with()
+        model.to.assert_not_called()
+        pd.testing.assert_series_equal(history.series(request.anchor), before)
