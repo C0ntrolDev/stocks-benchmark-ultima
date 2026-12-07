@@ -8,6 +8,7 @@ import pandas as pd
 from ..core.adapter import Adapter
 from ..core.contracts import ForecastRequest
 from ..core.dataset import History
+from ..core.schema import _is_integral
 from ._quantiles import _Quantiles, _forecast_array, _output_quantiles
 from ._series import _prepare_series, _validate_series
 from .device import resolve_device
@@ -40,8 +41,9 @@ class AuroraAdapter(Adapter):
         output_col: str = "prediction",
         quantiles: _Quantiles | None = None,
     ) -> None:
-        if num_samples <= 0 or inference_token_len <= 0:
-            raise ValueError("Aurora sample count and token length must be positive")
+        for parameter, value in (("num_samples", num_samples), ("inference_token_len", inference_token_len)):
+            if not _is_integral(value) or value <= 0:
+                raise ValueError(f"Aurora {parameter} must be a positive integer")
         actual = _model_device(model)
         requested = actual if device is None else resolve_device(device)
         if _canonical_device(requested) != _canonical_device(actual):
@@ -58,8 +60,8 @@ class AuroraAdapter(Adapter):
         self._model.eval()
         self._headlines = headlines
         self._device = device
-        self._num_samples = num_samples
-        self._inference_token_len = inference_token_len
+        self._num_samples = int(num_samples)
+        self._inference_token_len = int(inference_token_len)
 
     @classmethod
     def from_pretrained(

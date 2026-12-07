@@ -1,4 +1,4 @@
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import timedelta
 from decimal import Decimal
 from enum import Enum
@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from forecast_benchmark import (
-    Accuracy, Actuals, Adapter, BrierScore, Dataset, ForecastStep, History, MAE, MSE,
+    Accuracy, Actuals, Adapter, BrierScore, Dataset, Evaluation, ForecastStep, History, MAE, MSE,
     PinballLoss, Scenario, TruthContext, evaluate, rolling, run, wrap,
 )
 from forecast_benchmark.adapters import LastValueAdapter, LinearTrendAdapter
@@ -434,6 +434,19 @@ class TypedOutputsTest(TestCase):
         with self.assertRaisesRegex(ValueError, 'missing schema'):
             evaluate(original, schemas={}, **options)
         self.assertEqual(len(model.calls), 2)
+
+    def test_brier_direct_call_accepts_boolean_dtype_and_rejects_nonbinary_actuals(self):
+        evaluation = Evaluation(
+            model='test', anchor='market.close', scenario=self.scenario,
+            predictions_schema={'prob_up': float}, actuals_schema={'is_up': bool}, dataset=self.dataset,
+            _predictions=pd.DataFrame({'prob_up': [0.75, 0.125]}),
+            _actuals=pd.DataFrame({'is_up': pd.Series([True, False], dtype=bool)}), _requests=(),
+        )
+        metric = BrierScore()
+        self.assertAlmostEqual(metric(evaluation), 0.0390625)
+        nonbinary = replace(evaluation, actuals_schema={'is_up': int}, _actuals=pd.DataFrame({'is_up': [2, 0]}))
+        with self.assertRaisesRegex(ValueError, 'is_up.*binary'):
+            metric(nonbinary)
 
     def test_brier_pinball_and_custom_validation(self):
         values = {'prediction': 109, 'prob_up': 0.75, 'low': 102, 'high': 112}

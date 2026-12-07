@@ -125,6 +125,7 @@ class Dataset:
     def row_at(self, table: str, timestamp: TimestampInput | None) -> pd.Series | None:
         """Return the unique row at an exact observation time, or None for a None timestamp."""
         if timestamp is None:
+            self._unique_table(table, table)
             return None
         return self.rows_at(table, (timestamp,)).iloc[0].copy()
 

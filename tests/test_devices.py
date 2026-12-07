@@ -70,6 +70,14 @@ class DeviceTest(TestCase):
         model.to.assert_not_called()
         self.assertEqual(model.eval.call_count, 2)
 
+    def test_aurora_requires_positive_integer_sample_count_and_token_length(self):
+        model = Model()
+        for parameter in ('num_samples', 'inference_token_len'):
+            for value in (0, -1, True, np.bool_(True), 2.0, '2', None, np.timedelta64(2, 'D')):
+                with self.subTest(parameter=parameter, value=value), self.assertRaisesRegex(ValueError, parameter):
+                    AuroraAdapter(model, **{parameter: value})
+        model.eval.assert_not_called()
+
     def test_injected_auto_validates_without_relocating(self):
         torch = Mock()
         torch.cuda.is_available.return_value = True
@@ -184,7 +192,7 @@ class DeviceTest(TestCase):
         model, torch = Model('cuda:1'), Mock()
         tensor = model.generate.return_value
         torch.as_tensor.side_effect = lambda values, *, device: values
-        adapter = AuroraAdapter(model, device='cuda:1', num_samples=2,
+        adapter = AuroraAdapter(model, device='cuda:1', num_samples=np.int64(2), inference_token_len=np.int64(24),
                                 quantiles={0.25: 'lower', 0.75: 'upper'})
         request = ForecastRequest('s', self.dates[0], 'market.close', (self.dates[2],),
                                   self.dates[1:], self.dates[0])
@@ -197,6 +205,8 @@ class DeviceTest(TestCase):
         self.assertEqual(response.upper.tolist(), [108.5])
         self.assertEqual(torch.as_tensor.call_args.kwargs['device'], 'cuda:1')
         self.assertEqual(model.generate.call_args.kwargs['max_output_length'], 2)
+        self.assertEqual(model.generate.call_args.kwargs['num_samples'], 2)
+        self.assertEqual(model.generate.call_args.kwargs['inference_token_len'], 24)
         tensor.detach.return_value.cpu.assert_called_once_with()
         model.to.assert_not_called()
         pd.testing.assert_series_equal(history.series(request.anchor), before)

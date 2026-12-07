@@ -87,7 +87,9 @@ class BrierScore:
         _check_type(pred_schema, self.pred, (float,))
 
     def _check_binary_actuals(self, frame: pd.DataFrame) -> None:
-        if not frame[self.actual].isin((0, 1)).all():
+        values = frame[self.actual]
+        binary = (False, True) if pd.api.types.is_bool_dtype(values.dtype) else (0, 1)
+        if not values.isin(binary).all():
             raise ValueError(f"actuals: column {self.actual!r} must contain binary values")
 
     def __call__(self, evaluation: Evaluation) -> float:

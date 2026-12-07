@@ -174,7 +174,9 @@ class BacktestTest(TestCase):
         row = self.dataset.row_at(table='market', timestamp=np.datetime64('2025-02-03'))
         self.assertEqual(row.name, MONDAY)
         self.assertEqual(row['close'], 101)
-        self.assertIsNone(self.dataset.row_at('unknown', None))
+        self.assertIsNone(self.dataset.row_at('market', None))
+        with self.assertRaisesRegex(ValueError, '[Uu]nknown table'):
+            self.dataset.row_at('unknown', None)
         pd.testing.assert_frame_equal(self.dataset.rows_at('market', []), table.iloc[:0])
         window = self.dataset.window('market')
         for read in (table, target, window):
@@ -201,8 +203,9 @@ class BacktestTest(TestCase):
         self.assertEqual(dataset.window('news', after=TUESDAY).headline.tolist(), ['new'])
         self.assertEqual(dataset.window('news', through=MONDAY).headline.tolist(), ['old'])
         self.assertTrue(dataset.window('news', after=WEDNESDAY, through=MONDAY).empty)
-        with self.assertRaisesRegex(ValueError, 'ambiguous timestamp'):
-            dataset.row_at('news', MONDAY)
+        for timestamp in (MONDAY, None):
+            with self.subTest(timestamp=timestamp), self.assertRaisesRegex(ValueError, 'ambiguous timestamp'):
+                dataset.row_at('news', timestamp)
         with self.assertRaisesRegex(ValueError, 'ambiguous timestamp'):
             dataset.rows_at('news', [WEDNESDAY])
 
