@@ -470,7 +470,7 @@ class TypedOutputsTest(TestCase):
             'mae': MAE(), 'mse': MSE(), 'prob': BrierScore(),
             'pinball': PinballLoss({0.1: 'low', 0.9: 'high'}), 'custom': Custom(),
         })
-        np.testing.assert_allclose(report.metrics.value, [1, 1, 0.0625, 0.5, 1])
+        np.testing.assert_allclose(report.metrics.value.tolist(), [1, 1, 0.0625, 0.5, 1])
         self.assertEqual(calls, [(report.schemas['test'], builder.schema)])
         with self.assertRaisesRegex(ValueError, 'prob.*binary'):
             self.run_models([model], actuals=Actuals().derive('is_up', int, lambda *_: [2]),

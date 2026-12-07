@@ -69,7 +69,7 @@ print(report.metrics)
 
 | Сигнатура | Описание |
 | --- | --- |
-| `Scenario(name, cutoff=None, forecast_dates=None, history_windows={}, steps=None)` | `name` уникально в прогоне. Передайте `cutoff` и `forecast_dates` для одного шага или `steps` со списком `ForecastStep` либо результатом `rolling()`. `history_windows` задаёт положительную длительность для каждой ссылки `таблица.столбец`. |
+| `Scenario(name, cutoff=None, forecast_dates=None, history_windows={}, steps=None)` | `name` уникально в прогоне. Передайте `cutoff` и `forecast_dates` для одного шага или `steps` со списком `ForecastStep` либо результатом `rolling()`. `history_windows` задаёт положительную длительность или число строк для каждой ссылки `таблица.столбец`. |
 | `ForecastStep(cutoff, forecast_dates)` | Отсечка и непустая упорядоченная последовательность уникальных дат прогноза. Даты идут после отсечки и существуют в `anchor`. Отсечки шагов уникальны в сценарии. |
 | `rolling(*, steps_ahead, cutoffs=None, start_date=None, end_date=None, target_dates="all")` | Берёт `steps_ahead` следующих строк `anchor`. Передайте уникальные `cutoffs` или обе границы периода включительно. `target_dates="all"` включает весь горизонт, `"last"` оставляет последнюю дату. |
 
@@ -79,7 +79,7 @@ from stocks_benchmark_ultima import ForecastStep
 explicit = Scenario(
     "explicit",
     steps=[ForecastStep(dates[1], [dates[2]]), ForecastStep(dates[2], [dates[4]])],
-    history_windows={"market.close": timedelta(days=30)},
+    history_windows={"market.close": 30},
 )
 print(run(dataset, models, "market.close", [explicit]).metrics)
 ```
@@ -89,7 +89,7 @@ print(run(dataset, models, "market.close", [explicit]).metrics)
 | Сигнатура | Описание |
 | --- | --- |
 | `Dataset(tables, time_columns)` | Принимает словарь именованных `pd.DataFrame` и отображение имён таблиц на их столбцы времени. Сортирует таблицы по времени. |
-| `dataset.slice(cutoff, history_windows) -> History` | Возвращает ряды с независимыми индексами. Для каждого поля окно `(cutoff - duration, cutoff]` задаётся отдельно через `timedelta` или `pd.Timedelta`. |
+| `dataset.slice(cutoff, history_windows) -> History` | Возвращает ряды с независимыми индексами. `timedelta` или `pd.Timedelta` задаёт окно `(cutoff - duration, cutoff]`. Положительное целое `k` выбирает до `k` последних существующих строк соответствующей таблицы на момент отсечки включительно. |
 | `history.series(ref) -> pd.Series` | Возвращает копию ряда по ссылке `ref` из `history.fields`. Наличие поля можно проверить через `ref in history`. |
 | `table(name) -> pd.DataFrame` | Копия таблицы `name`, отсортированная по времени. |
 | `row_at(table, timestamp) -> pd.Series \| None` | Копия строки с точной меткой `timestamp`. При `timestamp=None` возвращает `None`. |
@@ -239,7 +239,7 @@ print(report.metrics)
 
 | Сигнатура | Описание |
 | --- | --- |
-| `metric(evaluation) -> float` | Возвращает конечное число. `Evaluation` содержит прогнозы и факты для одной модели и сценария, их схемы и исходный `dataset`. |
+| `metric(evaluation) -> Any` | `Evaluation` содержит прогнозы и факты для одной модели и сценария, их схемы и исходный `dataset`. Результат метрики сохраняется как есть в колонке `report.metrics["value"]` с типом `object`. Можно вернуть, например, число, словарь или `pd.DataFrame`. `None` вызывает ошибку. Вещественные числа и `Decimal` должны быть конечными. Встроенные метрики возвращают `float`. |
 | `validate(pred_schema, actual_schema)` | Необязательный метод метрики для проверки схем до вызова моделей. |
 | `evaluation.steps() -> Iterator[EvaluationStep]` | Восстанавливает по порядку отсечек `request`, `history`, прогнозы и факты. `realized` содержит строки `anchor` после отсечки до последней даты прогноза включительно. |
 

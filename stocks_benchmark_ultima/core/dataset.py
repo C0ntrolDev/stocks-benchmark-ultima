@@ -6,9 +6,11 @@ from typing import TypeAlias
 import numpy as np
 import pandas as pd
 
+from .schema import _is_integral
+
 
 TimestampInput: TypeAlias = date | str | np.datetime64
-HistoryWindow: TypeAlias = timedelta | pd.Timedelta
+HistoryWindow: TypeAlias = timedelta | pd.Timedelta | int
 
 
 class Dataset:
@@ -53,36 +55,35 @@ class Dataset:
         return self._tables[name], column
 
     def slice(self, cutoff: TimestampInput, history_windows: Mapping[str, HistoryWindow]) -> "History":
-        """Return only named fields, each with its own observed-time window."""
+        """Return named fields with a duration or row-count window ending at cutoff."""
         timestamp = _convert_timestamp(cutoff, "cutoff")
+        fields = {}
+        for ref, (table, column, rows) in self._history_slices(timestamp, history_windows).items():
+            fields[ref] = pd.Series(table.frame[column].iloc[rows].array.copy(),
+                                    index=table.observed[rows], name=ref)
+        return History._from_owned_fields(fields)
+
+    def _history_slices(
+        self, cutoff: pd.Timestamp, history_windows: Mapping[str, HistoryWindow],
+    ) -> dict[str, tuple["_Table", str, slice]]:
         if not isinstance(history_windows, Mapping):
             raise ValueError("history_windows: expected a mapping of full field references")
-        bounds = self._history_bounds(timestamp, history_windows)
-        fields = {}
-        for ref, lower in bounds.items():
+        slices = {}
+        for ref, window in history_windows.items():
             table, column = self._field(ref)
-            if table.observed.empty:
-                observed = table.observed
-                values = table.frame[column].array.copy()
-            else:
-                mask = (table.observed > lower) & (table.observed <= timestamp)
-                observed = table.observed[mask]
-                values = table.frame.loc[mask, column].array.copy()
-            fields[ref] = pd.Series(values, index=observed, name=ref)
-        return History(fields)
-
-    def _history_bounds(self, cutoff: pd.Timestamp,
-                        history_windows: Mapping[str, HistoryWindow]) -> dict[str, pd.Timestamp]:
-        bounds = {}
-        for ref, duration in history_windows.items():
-            table, _ = self._field(ref)
-            duration = _check_duration(duration, f"history_windows[{ref!r}]")
+            window = _check_history_window(window, f"history_windows[{ref!r}]")
             self._check_timezone(table, cutoff, ref)
-            try:
-                bounds[ref] = cutoff - duration
-            except (OverflowError, ValueError) as exc:
-                raise ValueError(f"{ref}: invalid history boundary") from exc
-        return bounds
+            end = _right_position(table.observed, cutoff)
+            if isinstance(window, int):
+                start = max(0, end - window)
+            else:
+                try:
+                    lower = cutoff - window
+                except (OverflowError, ValueError) as exc:
+                    raise ValueError(f"{ref}: invalid history boundary") from exc
+                start = _right_position(table.observed, lower)
+            slices[ref] = table, column, slice(start, end)
+        return slices
 
     @staticmethod
     def _check_timezone(table: "_Table", timestamp: pd.Timestamp, label: str, *, allow_empty: bool = True) -> None:
@@ -156,13 +157,16 @@ class Dataset:
         label = f"{name} {side}"
         timestamp = _convert_timestamp(bound, label)
         self._check_timezone(table, timestamp, label, allow_empty=False)
-        observed = table.observed
-        if observed.empty or timestamp < observed[0]:
-            return 0
-        if timestamp >= observed[-1]:
-            return len(observed)
-        # Floor to the index unit so the right insertion point includes every observation at the bound.
-        return observed.searchsorted(timestamp.as_unit(observed.unit), side="right")
+        return _right_position(table.observed, timestamp)
+
+
+def _right_position(observed: pd.DatetimeIndex, timestamp: pd.Timestamp) -> int:
+    if observed.empty or timestamp < observed[0]:
+        return 0
+    if timestamp >= observed[-1]:
+        return len(observed)
+    # Floor to the index unit so the right insertion point includes every observation at the bound.
+    return int(observed.searchsorted(timestamp.as_unit(observed.unit), side="right"))
 
 
 class History:
@@ -170,6 +174,12 @@ class History:
 
     def __init__(self, fields: Mapping[str, pd.Series]) -> None:
         self.__fields = {ref: _copy_series(values) for ref, values in fields.items()}
+
+    @classmethod
+    def _from_owned_fields(cls, fields: dict[str, pd.Series]) -> "History":
+        history = cls.__new__(cls)
+        history.__fields = fields
+        return history
 
     @property
     def fields(self) -> frozenset[str]:
@@ -185,7 +195,9 @@ class History:
 
 
 def _copy_series(values: pd.Series) -> pd.Series:
-    return values.copy(deep=True).set_axis(values.index.copy(deep=True))
+    copied = values.copy(deep=True)
+    copied.index = values.index.copy(deep=True)
+    return copied
 
 
 @dataclass
@@ -229,7 +241,9 @@ def _convert_timestamp(value: object, label: str) -> pd.Timestamp:
     return timestamp
 
 
-def _check_duration(value: object, label: str) -> HistoryWindow:
+def _check_history_window(value: object, label: str) -> HistoryWindow:
+    if _is_integral(value) and value > 0:
+        return int(value)
     if isinstance(value, (timedelta, pd.Timedelta)) and value > timedelta(0):
         return value
-    raise ValueError(f"{label}: expected a positive duration")
+    raise ValueError(f"{label}: expected a positive duration or integer row count")

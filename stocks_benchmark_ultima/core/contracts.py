@@ -5,7 +5,7 @@ from typing import Literal, Protocol
 
 import pandas as pd
 
-from .dataset import History, HistoryWindow, TimestampInput, _check_duration, _convert_timestamp
+from .dataset import History, HistoryWindow, TimestampInput, _check_history_window, _convert_timestamp
 from .schema import Schema, _is_integral
 
 
@@ -97,10 +97,10 @@ class Scenario:
         if not isinstance(self.history_windows, Mapping):
             raise ValueError("history_windows: expected a mapping")
         windows = {}
-        for ref, duration in self.history_windows.items():
+        for ref, window in self.history_windows.items():
             if not isinstance(ref, str) or not all(ref.partition(".")[::2]):
                 raise ValueError("history_windows: expected full table.column references")
-            windows[ref] = _check_duration(duration, f"history_windows[{ref!r}]")
+            windows[ref] = _check_history_window(window, f"history_windows[{ref!r}]")
         object.__setattr__(self, "history_windows", MappingProxyType(windows))
         if self.steps is None:
             step = ForecastStep(self.cutoff, self.forecast_dates)

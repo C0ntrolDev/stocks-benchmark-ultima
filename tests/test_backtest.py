@@ -1,12 +1,14 @@
 from dataclasses import FrozenInstanceError
 from datetime import timedelta
+from decimal import Decimal
+from fractions import Fraction
 from unittest import TestCase
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
-from stocks_benchmark_ultima import Dataset, ForecastStep, Scenario, MAE, MSE, evaluate, rolling, run
+from stocks_benchmark_ultima import Dataset, ForecastStep, History, Scenario, MAE, MSE, evaluate, rolling, run
 from stocks_benchmark_ultima.core import runner as runner_module
 
 MONDAY, TUESDAY, WEDNESDAY, THURSDAY = pd.date_range('2025-02-03', periods=4)
@@ -87,6 +89,35 @@ class BacktestTest(TestCase):
         self.assertEqual(short.series('market.close').tolist(), [102])
         self.assertTrue(long.series('market.volume').notna().all())
 
+    def test_row_count_windows_use_existing_rows_in_stable_time_order(self):
+        news = pd.DataFrame({'at': [TUESDAY, MONDAY - 4 * DAY, TUESDAY, WEDNESDAY],
+                             'headline': ['first', 'old', 'second', 'future']})
+        dataset = Dataset({'market': self.market, 'news': news}, {'market': 'at', 'news': 'at'})
+        scenario = self.scenario(cutoff=TUESDAY, windows={
+            'market.close': np.uint64(1), 'market.volume': pd.Timedelta(days=2), 'news.headline': 2,
+        })
+        self.backtest(dataset=dataset, scenarios=[scenario])
+        history, _ = self.model.calls[0]
+        self.assertEqual(history.series('market.close').tolist(), [102])
+        self.assertEqual(history.series('market.volume').tolist(), [200000, 220000])
+        headlines = history.series('news.headline')
+        self.assertEqual(headlines.tolist(), ['first', 'second'])
+        self.assertEqual(headlines.index.tolist(), [TUESDAY, TUESDAY])
+        self.assertEqual(dataset.slice(TUESDAY, {'news.headline': 1}).series('news.headline').tolist(),
+                         ['second'])
+        gap = dataset.slice(TUESDAY - DAY / 2, {'news.headline': 10**30})
+        self.assertEqual(gap.series('news.headline').tolist(), ['old'])
+
+    def test_history_windows_reject_invalid_durations_and_row_counts(self):
+        for value in (0, -1, np.int64(-1), True, np.bool_(True), 2.0, '2', np.timedelta64(2, 'D'),
+                      timedelta(0), pd.Timedelta(days=-1), pd.NaT):
+            windows = {'market.close': value}
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'positive duration or integer row count'):
+                    self.scenario(windows=windows)
+                with self.assertRaisesRegex(ValueError, 'positive duration or integer row count'):
+                    self.dataset.slice(MONDAY, windows)
+
     def test_scenario_freezes_inputs(self):
         dates, windows = [WEDNESDAY], {'market.close': DAY}
         scenario = self.scenario(dates=dates, windows=windows)
@@ -158,10 +189,35 @@ class BacktestTest(TestCase):
             self.assertEqual(model.calls, [])
 
     def test_empty_history_retains_field_dtype_and_datetime_index(self):
-        history = self.dataset.slice(MONDAY - 5 * DAY, {'market.close': DAY, 'news.headline': DAY})
-        self.assertEqual(history.series('market.close').dtype, self.market.close.dtype)
-        self.assertIsInstance(history.series('market.close').index, pd.DatetimeIndex)
-        self.assertTrue(history.series('news.headline').empty)
+        for window in (DAY, 3):
+            with self.subTest(window=window):
+                history = self.dataset.slice(MONDAY - 5 * DAY, {'market.close': window, 'news.headline': window})
+                self.assertEqual(history.series('market.close').dtype, self.market.close.dtype)
+                self.assertIsInstance(history.series('market.close').index, pd.DatetimeIndex)
+                self.assertTrue(history.series('news.headline').empty)
+
+    def test_history_isolates_constructor_inputs_and_dataset_slices(self):
+        ref = 'market.close'
+        source = pd.Series([101, 102], index=pd.DatetimeIndex([MONDAY, TUESDAY]), name=ref)
+        fields = {ref: source}
+        direct = History(fields)
+        fields.clear()
+
+        def mutate(series):
+            series.iloc[0] = -999
+            index_values = series.index.values
+            index_values.setflags(write=True)
+            index_values[0] = np.datetime64('2000-01-01')
+
+        mutate(source)
+        for history in (direct, self.dataset.slice(TUESDAY, {ref: 2, 'market.volume': DAY})):
+            mutate(history.series(ref))
+            read = history.series(ref)
+            self.assertEqual(read.tolist(), [101, 102])
+            self.assertEqual(read.index.tolist(), [MONDAY, TUESDAY])
+        fresh = self.dataset.slice(TUESDAY, {ref: 2, 'market.volume': DAY})
+        self.assertEqual(fresh.series(ref).tolist(), [101, 102])
+        self.assertEqual(fresh.series('market.volume').index.tolist(), [TUESDAY])
 
     def test_dataset_reads_tables_and_exact_rows_as_copies(self):
         table = self.dataset.table('market')
@@ -227,6 +283,25 @@ class BacktestTest(TestCase):
             with self.subTest(table=table), self.assertRaisesRegex(ValueError, 'time zone'):
                 dataset.window(table, after=dates[0], through=WEDNESDAY)
         self.assertTrue(dataset.window('empty', through=dates[0]).empty)
+
+    def test_history_slices_validate_time_zones_and_keep_exact_boundaries(self):
+        dates = pd.date_range(MONDAY, periods=4, tz='UTC', unit='us')
+        aware_news = self.news.assign(at=dates)
+        dataset = Dataset({'news': aware_news, 'empty': aware_news.iloc[:0], 'market': self.market},
+                          {'news': 'at', 'empty': 'at', 'market': 'at'})
+        cutoff = dates[1].tz_convert('Asia/Tokyo') + pd.Timedelta(nanoseconds=1)
+        for window, expected in ((2, ['next day', 'on time']),
+                                 (pd.Timedelta(days=1, nanoseconds=1), ['on time']),
+                                 (pd.Timedelta(days=1, nanoseconds=2), ['next day', 'on time'])):
+            with self.subTest(window=window):
+                history = dataset.slice(cutoff, {'news.headline': window})
+                self.assertEqual(history.series('news.headline').tolist(), expected)
+                self.assertTrue(dataset.slice(MONDAY, {'empty.headline': window}).series('empty.headline').empty)
+                with self.assertRaisesRegex(ValueError, r'news\.headline.*time zone'):
+                    self.backtest(dataset=dataset, scenarios=[self.scenario(windows={'news.headline': window})])
+                with self.assertRaisesRegex(ValueError, r'market\.close.*time zone'):
+                    dataset.slice(cutoff, {'market.close': window})
+                self.assertEqual(self.model.calls, [])
 
     def test_submicrosecond_cutoff_on_microsecond_anchor(self):
         dates = pd.date_range('2025-02-03', periods=3, freq='D', unit='us')
@@ -418,15 +493,61 @@ class BacktestTest(TestCase):
         self.assertEqual(len(seen), 2)
         self.assertEqual(len(self.model.calls), 2)
 
-    def test_evaluate_checks_context_and_metric_results(self):
+    def test_evaluate_checks_context(self):
         scenario = self.scenario()
         report = run(self.dataset, [self.model], 'market.close', [scenario])
         for frame in [report.predictions.assign(scenario='unknown'),
                       report.predictions.assign(target_at=THURSDAY)]:
             with self.subTest(frame=frame), self.assertRaises(ValueError):
                 evaluate(frame, dataset=self.dataset, anchor='market.close', scenarios=[scenario])
-        for result in ('bad', np.nan, np.inf, True):
+    def test_metric_rejects_none_and_nonfinite_numeric_scalars(self):
+        scenario = self.scenario()
+        report = self.backtest(scenarios=[scenario])
+        for result in (None, float('nan'), np.float32(np.nan), float('inf'), np.float64(-np.inf),
+                       Decimal('NaN'), Decimal('sNaN'), Decimal('Infinity'), Decimal('-Infinity'),
+                       np.timedelta64('NaT', 'D')):
             with self.subTest(result=result), self.assertRaisesRegex(
-                    ValueError, "Metric 'bad'.*stub.*monday"):
+                    ValueError, "Metric 'bad'.*stub.*monday.*(None|finite number)"):
                 evaluate(report.predictions, dataset=self.dataset, anchor='market.close', scenarios=[scenario],
                          metrics={'bad': lambda evaluation: result})
+
+    def test_metric_preserves_result_objects_and_numeric_types(self):
+        class Custom:
+            def __array__(self, dtype=None, copy=None):
+                raise AssertionError('The metric result must be stored as an object')
+
+        scenario = self.scenario()
+        results = {
+            'int': 10**400,
+            'int64': np.int64(2**53 + 1),
+            'float32': np.float32(0.25),
+            'longdouble': np.finfo(np.longdouble).max,
+            'decimal': Decimal('1.00000000000000000001e+400'),
+            'fraction': Fraction(1, 3),
+            'timedelta64': np.timedelta64(4, 'D'),
+            'bool': True,
+            'numpy_bool': np.bool_(False),
+            'string': 'high',
+            'list': [1, np.nan],
+            'dict': {'offset': 1},
+            'array': np.array([4.5, np.inf]),
+            'series': pd.Series([1, 2]),
+            'dataframe': pd.DataFrame({'a': [1]}),
+            'custom': Custom(),
+        }
+        metrics = {name: (lambda evaluation, value=value: value) for name, value in results.items()}
+        metrics['mae'] = MAE()
+        report = self.backtest(scenarios=[scenario], metrics=metrics)
+        rescored = evaluate(report.predictions, dataset=self.dataset, anchor='market.close',
+                            scenarios=[scenario], metrics=metrics)
+        for scores in (report.metrics, rescored):
+            self.assertEqual(scores.columns.tolist(), ['model', 'scenario', 'anchor', 'metric', 'value', 'n_scored'])
+            self.assertEqual(scores.metric.tolist(), list(metrics))
+            self.assertEqual(scores.n_scored.tolist(), [1] * len(metrics))
+            scored = scores.set_index('metric')['value']
+            for name, result in results.items():
+                with self.subTest(name=name):
+                    self.assertIs(scored[name], result)
+            self.assertIs(type(scored['mae']), float)
+        results['dict']['offset'] = 3
+        self.assertEqual(report.metrics.set_index('metric').at['dict', 'value']['offset'], 3)

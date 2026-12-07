@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TypeAlias
+from typing import Any, TypeAlias
 
 import numpy as np
 import pandas as pd
@@ -9,7 +9,7 @@ import pandas as pd
 from .evaluation import Evaluation
 from .schema import Schema, _check_column_name, _finite_real
 
-Metric: TypeAlias = Callable[[Evaluation], float]
+Metric: TypeAlias = Callable[[Evaluation], Any]
 _NUMERIC = (float, int)
 
 

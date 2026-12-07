@@ -2,7 +2,6 @@ from collections.abc import Iterable, Mapping, Set
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
-from math import isfinite
 from numbers import Real
 from types import MappingProxyType
 
@@ -22,7 +21,8 @@ from .schema import (
 _POINTS = ["cutoff", "target_at"]
 _ACTUAL_KEYS = ["scenario", *_POINTS]
 _PREDICTION_KEYS = ["model", *_ACTUAL_KEYS]
-_METRIC_COLUMNS = ["model", "scenario", "anchor", "metric", "value", "n_scored"]
+_METRIC_KEYS = ["model", "scenario", "anchor", "metric"]
+_METRIC_COLUMNS = [*_METRIC_KEYS, "value", "n_scored"]
 
 
 @dataclass
@@ -176,7 +176,7 @@ def _prepare(dataset: Dataset, anchor: str, scenarios: tuple[Scenario, ...]) -> 
             label = f"Scenario {scenario.name!r}, cutoff {step.cutoff}"
             try:
                 dataset._check_timezone(table, step.cutoff, anchor)
-                dataset._history_bounds(step.cutoff, scenario.history_windows)
+                dataset._history_slices(step.cutoff, scenario.history_windows)
                 dates = tuple(step.forecast_dates)
                 future, context_end = dataset._forecast_times(anchor, step.cutoff, dates)
                 absent = set(dates).difference(future)
@@ -393,6 +393,7 @@ def _score(
     dataset: Dataset, prepared: list[tuple[Scenario, ForecastRequest]],
 ) -> pd.DataFrame:
     rows = []
+    values = []
     definitions = {}
     requests: dict[str, list[ForecastRequest]] = {}
     for scenario, request in prepared:
@@ -411,9 +412,18 @@ def _score(
         for metric, function in compatible[model].items():
             try:
                 value = function(evaluation)
-                if not _finite_real(value) or not isfinite(float(value)):
-                    raise ValueError(f"expected a finite number, got {value!r}")
+                if value is None:
+                    raise ValueError("metric returned None")
+                if isinstance(value, (Real, Decimal)) and not isinstance(value, bool):
+                    finite = np.isfinite(value) if isinstance(value, np.timedelta64) else _finite_real(value)
+                    if not finite:
+                        raise ValueError(f"expected a finite number, got {value!r}")
             except Exception as exc:
                 raise ValueError(f"Metric {metric!r}, model {model!r}, scenario {scenario!r}: {exc}") from exc
-            rows.append((model, scenario, anchor, metric, float(value), len(points)))
-    return pd.DataFrame(rows, columns=_METRIC_COLUMNS)
+            rows.append((model, scenario, anchor, metric, len(points)))
+            values.append(value)
+    scores = pd.DataFrame(rows, columns=[*_METRIC_KEYS, "n_scored"])
+    # Build one object per cell without letting pandas or NumPy infer the result types.
+    objects = np.fromiter(values, dtype=object, count=len(values))
+    scores.insert(len(_METRIC_KEYS), "value", pd.Series(objects, dtype=object, copy=False))
+    return scores
