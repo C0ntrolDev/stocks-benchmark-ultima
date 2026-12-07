@@ -6,8 +6,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
-from forecast_benchmark import Dataset, ForecastRequest, History, Scenario, run
-from forecast_benchmark.adapters import TimestralAdapter
+from stocks_benchmark_ultima import Dataset, ForecastRequest, History, Scenario, run
+from stocks_benchmark_ultima.adapters import TimestralAdapter
 
 DAY = timedelta(days=1)
 
@@ -149,7 +149,7 @@ class TimestralTest(TestCase):
     def test_loader_once_forwards_model_device_revision_and_cache_options(self):
         sdk = Mock()
         sdk.TimestralForecaster.from_pretrained.return_value = self.forecaster
-        with patch('forecast_benchmark.adapters.timestral.import_module', return_value=sdk) as importer:
+        with patch('stocks_benchmark_ultima.adapters.timestral.import_module', return_value=sdk) as importer:
             adapter = TimestralAdapter.from_pretrained(
                 model_id='local/model', device='cuda:1', name='custom', revision='pinned',
                 cache_dir='/tmp/timestral-cache', local_files_only=True, past_covariates=['market.volume'])
@@ -166,15 +166,15 @@ class TimestralTest(TestCase):
         for available, device in ((False, 'cpu'), (True, 'cuda')):
             torch, sdk = Mock(), Mock()
             torch.cuda.is_available.return_value = available
-            with patch('forecast_benchmark.adapters.device.import_module', return_value=torch), patch(
-                    'forecast_benchmark.adapters.timestral.import_module', return_value=sdk):
+            with patch('stocks_benchmark_ultima.adapters.device.import_module', return_value=torch), patch(
+                    'stocks_benchmark_ultima.adapters.timestral.import_module', return_value=sdk):
                 TimestralAdapter.from_pretrained(device='auto')
             sdk.TimestralForecaster.from_pretrained.assert_called_once_with(
                 'mistralai/Timestral-209M', device=device, revision=None, cache_dir=None, local_files_only=False)
 
     def test_explicit_cpu_needs_no_torch_import_and_injection_never_loads_or_moves(self):
-        with patch('forecast_benchmark.adapters.timestral.import_module') as sdk, patch(
-                'forecast_benchmark.adapters.device.import_module') as torch:
+        with patch('stocks_benchmark_ultima.adapters.timestral.import_module') as sdk, patch(
+                'stocks_benchmark_ultima.adapters.device.import_module') as torch:
             self.backtest(TimestralAdapter(self.forecaster))
             sdk.assert_not_called()
             TimestralAdapter.from_pretrained()
@@ -185,7 +185,7 @@ class TimestralTest(TestCase):
     def test_loading_and_inference_gpu_errors_have_no_cpu_retry(self):
         sdk = Mock()
         sdk.TimestralForecaster.from_pretrained.side_effect = RuntimeError('CUDA out of memory')
-        with patch('forecast_benchmark.adapters.timestral.import_module', return_value=sdk):
+        with patch('stocks_benchmark_ultima.adapters.timestral.import_module', return_value=sdk):
             with self.assertRaisesRegex(RuntimeError, 'CUDA out of memory'):
                 TimestralAdapter.from_pretrained(device='cuda:1')
         sdk.TimestralForecaster.from_pretrained.assert_called_once_with(
@@ -202,7 +202,7 @@ class TimestralTest(TestCase):
                 TimestralAdapter(self.forecaster, past_covariates=refs)
 
     def test_native_quantile_accessor_validates_all_steps(self):
-        from forecast_benchmark import PinballLoss
+        from stocks_benchmark_ultima import PinballLoss
 
         output = Mock()
         tensor = Mock()

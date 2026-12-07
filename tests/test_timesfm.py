@@ -6,8 +6,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
-from forecast_benchmark import Dataset, ForecastRequest, History, Scenario, run
-from forecast_benchmark.adapters import TimesFM3Adapter
+from stocks_benchmark_ultima import Dataset, ForecastRequest, History, Scenario, run
+from stocks_benchmark_ultima.adapters import TimesFM3Adapter
 
 DAY = timedelta(days=1)
 
@@ -134,7 +134,7 @@ class TimesFM3Test(TestCase):
     def test_loader_forwards_checkpoint_options_and_loads_once(self):
         sdk = Mock()
         sdk.TimesFM3Forecaster.from_pretrained.return_value = self.forecaster
-        with patch('forecast_benchmark.adapters.timesfm.import_module', return_value=sdk) as importer:
+        with patch('stocks_benchmark_ultima.adapters.timesfm.import_module', return_value=sdk) as importer:
             adapter = TimesFM3Adapter.from_pretrained(
                 model_id='/tmp/model', device='cuda:1', name='custom', revision='weight-sha',
                 cache_dir='/tmp/hf-cache', local_files_only=True, past_covariates=['market.volume'])
@@ -151,27 +151,27 @@ class TimesFM3Test(TestCase):
         for available, device in [(False, 'cpu'), (True, 'cuda')]:
             torch, sdk = Mock(), Mock()
             torch.cuda.is_available.return_value = available
-            with patch('forecast_benchmark.adapters.device.import_module', return_value=torch), patch(
-                    'forecast_benchmark.adapters.timesfm.import_module', return_value=sdk):
+            with patch('stocks_benchmark_ultima.adapters.device.import_module', return_value=torch), patch(
+                    'stocks_benchmark_ultima.adapters.timesfm.import_module', return_value=sdk):
                 TimesFM3Adapter.from_pretrained(device='auto')
             sdk.TimesFM3Forecaster.from_pretrained.assert_called_once_with(
                 'google/timesfm-3.0-pytorch', device=device, revision=None, cache_dir=None,
                 local_files_only=False, per_core_batch_size=1)
-        with patch('forecast_benchmark.adapters.device.import_module') as torch, patch(
-                'forecast_benchmark.adapters.timesfm.import_module'):
+        with patch('stocks_benchmark_ultima.adapters.device.import_module') as torch, patch(
+                'stocks_benchmark_ultima.adapters.timesfm.import_module'):
             TimesFM3Adapter.from_pretrained(device='cpu')
             torch.assert_not_called()
 
     def test_wrapping_never_loads_or_moves_model_and_errors_never_retry_on_cpu(self):
         forecaster = Mock()
-        with patch('forecast_benchmark.adapters.timesfm.import_module') as importer:
+        with patch('stocks_benchmark_ultima.adapters.timesfm.import_module') as importer:
             TimesFM3Adapter(forecaster)
             importer.assert_not_called()
         forecaster.to.assert_not_called()
         forecaster.model.to.assert_not_called()
         sdk = Mock()
         sdk.TimesFM3Forecaster.from_pretrained.side_effect = RuntimeError('CUDA out of memory')
-        with patch('forecast_benchmark.adapters.timesfm.import_module', return_value=sdk):
+        with patch('stocks_benchmark_ultima.adapters.timesfm.import_module', return_value=sdk):
             with self.assertRaisesRegex(RuntimeError, 'CUDA out of memory'):
                 TimesFM3Adapter.from_pretrained(device='cuda:1')
         self.assertEqual(sdk.TimesFM3Forecaster.from_pretrained.call_count, 1)
@@ -187,7 +187,7 @@ class TimesFM3Test(TestCase):
                 TimesFM3Adapter(self.forecaster, past_covariates=refs)
 
     def test_native_quantile_matrix_sparse_positions_and_validation(self):
-        from forecast_benchmark import PinballLoss
+        from stocks_benchmark_ultima import PinballLoss
 
         tensor = Mock()
         levels = {0.9: 'high', 0.1: 'low'}

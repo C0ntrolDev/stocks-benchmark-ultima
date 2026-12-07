@@ -3,7 +3,7 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "forecast-benchmark"
+name = "stocks-benchmark-ultima"
 version = "0.1.0"
 description = "Backtesting for time-series forecast adapters"
 readme = "README.md"
@@ -17,8 +17,8 @@ timesfm = ["timesfm[torch]==3.0.2"]
 timestral = ["timestral @ git+https://github.com/mistralai/timestral.git@a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff"]
 
 [tool.setuptools.packages.find]
-include = ["forecast_benchmark*"]
+include = ["stocks_benchmark_ultima*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-forecast_benchmark = ["py.typed"]
+stocks_benchmark_ultima = ["py.typed"]

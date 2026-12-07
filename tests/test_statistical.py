@@ -4,8 +4,8 @@ from unittest import TestCase
 import numpy as np
 import pandas as pd
 
-from forecast_benchmark import Dataset, ForecastRequest, History, Scenario, run
-from forecast_benchmark.adapters import MeanAdapter, MedianAdapter
+from stocks_benchmark_ultima import Dataset, ForecastRequest, History, Scenario, run
+from stocks_benchmark_ultima.adapters import MeanAdapter, MedianAdapter
 
 DAY = timedelta(days=1)
 ADAPTERS = (MeanAdapter, MedianAdapter)

@@ -1,4 +1,4 @@
-# forecast-benchmark
+# stocks-benchmark-ultima
 
 Бэктест прогнозных моделей на временных рядах. Модели получают историю до отсечки, а прогнозы, факты и оценки возвращаются в таблицах pandas.
 
@@ -36,8 +36,8 @@ python -m pip install -e '.[timestral]'  # TimestralAdapter
 from datetime import timedelta
 import pandas as pd
 
-from forecast_benchmark import Dataset, Scenario, rolling, run
-from forecast_benchmark.adapters import LastValueAdapter, LinearTrendAdapter
+from stocks_benchmark_ultima import Dataset, Scenario, rolling, run
+from stocks_benchmark_ultima.adapters import LastValueAdapter, LinearTrendAdapter
 
 dates = pd.to_datetime([
     "2025-02-05", "2025-02-06", "2025-02-07",
@@ -74,7 +74,7 @@ print(report.metrics)
 | `rolling(*, steps_ahead, cutoffs=None, start_date=None, end_date=None, target_dates="all")` | Берёт `steps_ahead` следующих строк `anchor`. Передайте уникальные `cutoffs` или обе границы периода включительно. `target_dates="all"` включает весь горизонт, `"last"` оставляет последнюю дату. |
 
 ```python
-from forecast_benchmark import ForecastStep
+from stocks_benchmark_ultima import ForecastStep
 
 explicit = Scenario(
     "explicit",
@@ -104,7 +104,7 @@ print(run(dataset, models, "market.close", [explicit]).metrics)
 
 ## Базовые адаптеры
 
-Готовые адаптеры импортируются из `forecast_benchmark.adapters`. `name` уникально в прогоне, `series` задаёт поле из `history_windows` (по умолчанию `anchor`), `output_col` — имя числового прогноза.
+Готовые адаптеры импортируются из `stocks_benchmark_ultima.adapters`. `name` уникально в прогоне, `series` задаёт поле из `history_windows` (по умолчанию `anchor`), `output_col` — имя числового прогноза.
 
 | Сигнатура | Описание |
 | --- | --- |
@@ -155,7 +155,7 @@ direction_model = with_direction.select("is_up").named("trend_direction")
 `past_covariates` у Chronos-2, TimesFM 3 и Timestral задаёт числовые поля из `history_windows` с метками целевого ряда. У Aurora `headlines=("news", "headline")` читает текст из окна `news.headline`.
 
 ```python
-from forecast_benchmark.adapters import Chronos2Adapter
+from stocks_benchmark_ultima.adapters import Chronos2Adapter
 
 chronos = Chronos2Adapter.from_pretrained(
     device="auto",
@@ -182,7 +182,7 @@ print(run(dataset, [chronos], "market.close", scenarios, metrics={}).predictions
 Преобразования создают новые построители и сохраняют `target_at`.
 
 ```python
-from forecast_benchmark import Actuals
+from stocks_benchmark_ultima import Actuals
 
 base_facts = Actuals().column("market.close", name="price")
 extended_facts = (
@@ -222,7 +222,7 @@ combined_facts = extended_facts.drop("change").rename(price="actual")
 В `Accuracy("is_up", "is_up")` первый аргумент `pred` — имя колонки прогноза, второй `actual` — имя колонки факта. Имена могут различаться.
 
 ```python
-from forecast_benchmark import Accuracy, MAE
+from stocks_benchmark_ultima import Accuracy, MAE
 
 report = run(
     dataset, [price_model, direction_model], "market.close", scenarios,
@@ -257,7 +257,7 @@ print(report.metrics)
 | `evaluate(predictions, *, dataset, anchor, scenarios, actuals=None, metrics=None, schemas=None, strict_metrics=True) -> pd.DataFrame` | Принимает сохранённые прогнозы и параметры прогона, заново строит факты и возвращает метрики. Передайте `report.schemas` для сохранения типов. При `schemas=None` типы выводятся из значений. |
 
 ```python
-from forecast_benchmark import evaluate
+from stocks_benchmark_ultima import evaluate
 
 scores = evaluate(
     report.predictions,

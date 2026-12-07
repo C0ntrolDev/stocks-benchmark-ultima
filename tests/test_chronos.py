@@ -5,8 +5,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
-from forecast_benchmark import Dataset, Scenario, run
-from forecast_benchmark.adapters import Chronos2Adapter
+from stocks_benchmark_ultima import Dataset, Scenario, run
+from stocks_benchmark_ultima.adapters import Chronos2Adapter
 
 DAY = timedelta(days=1)
 
@@ -91,7 +91,7 @@ class ChronosTest(TestCase):
                 self.backtest(Chronos2Adapter(self.pipeline))
 
     def test_loader_loads_once_and_preserves_explicit_gpu_errors(self):
-        with patch('forecast_benchmark.adapters.chronos.import_module') as sdk:
+        with patch('stocks_benchmark_ultima.adapters.chronos.import_module') as sdk:
             sdk.return_value.Chronos2Pipeline.from_pretrained.return_value = self.pipeline
             adapter = Chronos2Adapter.from_pretrained(device='cuda:1', past_covariates=['market.open'])
             self.backtest(adapter)
@@ -110,7 +110,7 @@ class ChronosTest(TestCase):
             Chronos2Adapter(self.pipeline, joint=True)
 
     def test_arbitrary_quantiles_in_requested_order_and_fluent_reuse(self):
-        from forecast_benchmark import MAE
+        from stocks_benchmark_ultima import MAE
 
         tensor = Mock()
         tensor.detach.return_value.cpu.return_value.numpy.return_value = np.array([

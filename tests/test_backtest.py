@@ -6,8 +6,8 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from forecast_benchmark import Dataset, ForecastStep, Scenario, MAE, MSE, evaluate, rolling, run
-from forecast_benchmark.core import runner as runner_module
+from stocks_benchmark_ultima import Dataset, ForecastStep, Scenario, MAE, MSE, evaluate, rolling, run
+from stocks_benchmark_ultima.core import runner as runner_module
 
 MONDAY, TUESDAY, WEDNESDAY, THURSDAY = pd.date_range('2025-02-03', periods=4)
 DAY = timedelta(days=1)

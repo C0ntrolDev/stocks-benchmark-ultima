@@ -9,11 +9,11 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from forecast_benchmark import (
+from stocks_benchmark_ultima import (
     Accuracy, Actuals, Adapter, BrierScore, Dataset, Evaluation, ForecastStep, History, MAE, MSE,
     PinballLoss, Scenario, TruthContext, evaluate, rolling, run, wrap,
 )
-from forecast_benchmark.adapters import LastValueAdapter, LinearTrendAdapter
+from stocks_benchmark_ultima.adapters import LastValueAdapter, LinearTrendAdapter
 
 
 class Direction(Enum):

@@ -6,8 +6,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
-from forecast_benchmark import Dataset, Scenario, run
-from forecast_benchmark.adapters import AuroraAdapter, Chronos2Adapter, resolve_device
+from stocks_benchmark_ultima import Dataset, Scenario, run
+from stocks_benchmark_ultima.adapters import AuroraAdapter, Chronos2Adapter, resolve_device
 
 
 class Model:
@@ -33,7 +33,7 @@ class DeviceTest(TestCase):
             'market.close': timedelta(days=10), 'news.headline': timedelta(days=10)})
 
     def test_explicit_devices_need_no_torch_import(self):
-        with patch('forecast_benchmark.adapters.device.import_module') as importer:
+        with patch('stocks_benchmark_ultima.adapters.device.import_module') as importer:
             for device in ('cpu', 'cuda', 'cuda:1'):
                 self.assertEqual(resolve_device(device), device)
             importer.assert_not_called()
@@ -49,9 +49,9 @@ class DeviceTest(TestCase):
             torch.cuda.is_available.return_value = available
             torch.cuda.current_device.return_value = 1
             aurora.load_model.return_value = Model('cuda:1' if available else 'cpu')
-            with patch('forecast_benchmark.adapters.device.import_module', return_value=torch), patch(
-                    'forecast_benchmark.adapters.chronos.import_module', return_value=chronos), patch(
-                    'forecast_benchmark.adapters.aurora.import_module', side_effect={
+            with patch('stocks_benchmark_ultima.adapters.device.import_module', return_value=torch), patch(
+                    'stocks_benchmark_ultima.adapters.chronos.import_module', return_value=chronos), patch(
+                    'stocks_benchmark_ultima.adapters.aurora.import_module', side_effect={
                         'aurora': aurora, 'torch': torch}.__getitem__):
                 device = resolve_device('auto')
                 Chronos2Adapter.from_pretrained(device=device)
@@ -82,8 +82,8 @@ class DeviceTest(TestCase):
         torch = Mock()
         torch.cuda.is_available.return_value = True
         torch.cuda.current_device.return_value = 1
-        with patch('forecast_benchmark.adapters.device.import_module', return_value=torch), patch(
-                'forecast_benchmark.adapters.aurora.import_module', return_value=torch):
+        with patch('stocks_benchmark_ultima.adapters.device.import_module', return_value=torch), patch(
+                'stocks_benchmark_ultima.adapters.aurora.import_module', return_value=torch):
             model = Model('cuda:1')
             AuroraAdapter(model, device='auto')
             with self.assertRaisesRegex(ValueError, 'does not match'):
@@ -93,7 +93,7 @@ class DeviceTest(TestCase):
     def test_bare_cuda_means_current_device_not_zero(self):
         torch = Mock()
         torch.cuda.current_device.return_value = 1
-        with patch('forecast_benchmark.adapters.aurora.import_module', return_value=torch):
+        with patch('stocks_benchmark_ultima.adapters.aurora.import_module', return_value=torch):
             AuroraAdapter(Model('cuda:1'), device='cuda')
             with self.assertRaisesRegex(ValueError, 'does not match'):
                 AuroraAdapter(Model('cuda:0'), device='cuda')
@@ -113,7 +113,7 @@ class DeviceTest(TestCase):
         numeric = AuroraAdapter(model, device='cuda:1', name='numeric', num_samples=2)
         text = AuroraAdapter(model, device='cuda:1', name='text', headlines=('news', 'headline'), num_samples=2)
         torch.as_tensor.side_effect = lambda values, *, device: values
-        with patch('forecast_benchmark.adapters.aurora.import_module', return_value=torch):
+        with patch('stocks_benchmark_ultima.adapters.aurora.import_module', return_value=torch):
             report = run(self.dataset, [numeric, text], 'market.close', [self.scenario])
         model.to.assert_not_called()
         for call in torch.as_tensor.call_args_list:
@@ -144,7 +144,7 @@ class DeviceTest(TestCase):
         model.generate.return_value.detach.return_value.cpu.return_value.numpy.return_value = np.array([[[104]]])
         sdk.load_model.return_value = model
         sdk.as_tensor.side_effect = lambda values, *, device: values
-        with patch('forecast_benchmark.adapters.aurora.import_module', return_value=sdk):
+        with patch('stocks_benchmark_ultima.adapters.aurora.import_module', return_value=sdk):
             adapter = AuroraAdapter.from_pretrained(device='cpu', num_samples=1)
             scenarios = [Scenario(str(i), self.dates[i], (self.dates[i + 1],),
                                   {'market.close': timedelta(days=10)}) for i in range(2)]
@@ -156,7 +156,7 @@ class DeviceTest(TestCase):
     def test_gpu_loader_failure_has_no_cpu_retry(self):
         sdk = Mock()
         sdk.load_model.side_effect = RuntimeError('CUDA out of memory')
-        with patch('forecast_benchmark.adapters.aurora.import_module', return_value=sdk):
+        with patch('stocks_benchmark_ultima.adapters.aurora.import_module', return_value=sdk):
             with self.assertRaisesRegex(RuntimeError, 'CUDA out of memory'):
                 AuroraAdapter.from_pretrained(device='cuda:1')
         sdk.load_model.assert_called_once_with(device='cuda:1')
@@ -169,7 +169,7 @@ class DeviceTest(TestCase):
                                                'headline': pd.Series([], dtype=object)})},
                         {'market': 'at', 'news': 'at'})
         adapter = AuroraAdapter(model, headlines=('news', 'headline'), num_samples=2)
-        with patch('forecast_benchmark.adapters.aurora.import_module', return_value=torch):
+        with patch('stocks_benchmark_ultima.adapters.aurora.import_module', return_value=torch):
             run(empty, [adapter], 'market.close', [self.scenario])
             model.tokenizer.assert_not_called()
             for paths in (np.zeros((1, 1, 2)), np.full((1, 2, 2), np.nan)):
@@ -187,7 +187,7 @@ class DeviceTest(TestCase):
         self.assertTrue(history.series('news.headline').empty)
 
     def test_aurora_quantiles_over_samples_preserve_device_and_history(self):
-        from forecast_benchmark import ForecastRequest
+        from stocks_benchmark_ultima import ForecastRequest
 
         model, torch = Model('cuda:1'), Mock()
         tensor = model.generate.return_value
@@ -198,7 +198,7 @@ class DeviceTest(TestCase):
                                   self.dates[1:], self.dates[0])
         history = self.dataset.slice(request.cutoff, self.scenario.history_windows)
         before = history.series(request.anchor)
-        with patch('forecast_benchmark.adapters.aurora.import_module', return_value=torch):
+        with patch('stocks_benchmark_ultima.adapters.aurora.import_module', return_value=torch):
             response = adapter.named('band').predict(history, request)
         self.assertEqual(response.columns.tolist(), ['target_at', 'lower', 'upper'])
         self.assertEqual(response.lower.tolist(), [105.5])

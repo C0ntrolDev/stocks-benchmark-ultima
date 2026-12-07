@@ -4,8 +4,8 @@ from unittest import TestCase
 import numpy as np
 import pandas as pd
 
-from forecast_benchmark import Dataset, Scenario, run
-from forecast_benchmark.adapters import LastValueAdapter, LinearTrendAdapter
+from stocks_benchmark_ultima import Dataset, Scenario, run
+from stocks_benchmark_ultima.adapters import LastValueAdapter, LinearTrendAdapter
 
 DAY = timedelta(days=1)
 
@@ -45,7 +45,7 @@ class AdapterTest(TestCase):
             with self.subTest(windows=windows), self.assertRaisesRegex(ValueError, 'missing history'):
                 self.backtest(LinearTrendAdapter(), windows=windows)
         # Direct limited view may be externally supplied; date metadata detects staleness.
-        from forecast_benchmark import ForecastRequest
+        from stocks_benchmark_ultima import ForecastRequest
         request = ForecastRequest('s', self.dates[2], 'market.close', self.dates[3:],
                                   self.dates[3:], self.dates[2])
         history = self.dataset.slice(self.dates[1], {'market.close': 10 * DAY})
@@ -70,8 +70,8 @@ class AdapterTest(TestCase):
                 run(dataset, [LinearTrendAdapter()], 'market.close', [scenario])
 
     def test_explicit_series_and_output_column(self):
-        from forecast_benchmark import MAE
-        from forecast_benchmark.adapters import MeanAdapter, MedianAdapter
+        from stocks_benchmark_ultima import MAE
+        from stocks_benchmark_ultima.adapters import MeanAdapter, MedianAdapter
 
         scenario = Scenario('s', self.dates[2], self.dates[3:], {'market.volume': 10 * DAY})
         models = [kind(series='market.volume', output_col='volume') for kind in
